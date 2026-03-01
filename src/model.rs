@@ -59,8 +59,16 @@ pub struct FeatureSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstrumentSpecRecord {
+    pub exchange: String,
+    pub instrument: String,
+    pub tick_size: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "record_type", rename_all = "snake_case")]
 pub enum PersistedRecord {
+    InstrumentSpec(InstrumentSpecRecord),
     MarketEvent(MarketEvent),
     FeatureSnapshot(FeatureSnapshot),
 }

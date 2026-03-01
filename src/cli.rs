@@ -17,6 +17,12 @@ pub struct Cli {
     pub symbols: Vec<String>,
     #[arg(long, value_enum, default_value_t = SourceKind::Mock)]
     pub source: SourceKind,
+    #[arg(long, default_value = "https://api.binance.com")]
+    pub binance_rest_base_url: String,
+    #[arg(long, default_value = "wss://stream.binance.com:9443")]
+    pub binance_ws_base_url: String,
+    #[arg(long, default_value_t = 1000)]
+    pub binance_snapshot_limit: u16,
     #[arg(long, default_value_t = 10)]
     pub micro_vwap_levels: usize,
     #[arg(long, default_value_t = 500)]
@@ -52,6 +58,7 @@ pub struct Cli {
 #[derive(Debug, Copy, Clone, Eq, PartialEq, ValueEnum)]
 pub enum SourceKind {
     Mock,
+    BinanceSpot,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +66,9 @@ pub struct RuntimeConfig {
     pub exchange: String,
     pub symbols: Vec<String>,
     pub source: SourceKind,
+    pub binance_rest_base_url: String,
+    pub binance_ws_base_url: String,
+    pub binance_snapshot_limit: u16,
     pub micro_vwap_levels: usize,
     pub tick_trade_k: usize,
     pub contract_entropy_depth: usize,
@@ -101,6 +111,9 @@ impl TryFrom<Cli> for RuntimeConfig {
         if value.mid_buffer_len < 32 {
             bail!("--mid-buffer-len must be >= 32");
         }
+        if value.binance_snapshot_limit == 0 || value.binance_snapshot_limit > 5000 {
+            bail!("--binance-snapshot-limit must be in [1, 5000]");
+        }
 
         Ok(Self {
             exchange: value.exchange,
@@ -110,6 +123,9 @@ impl TryFrom<Cli> for RuntimeConfig {
                 .map(|s| s.trim().to_ascii_uppercase())
                 .collect(),
             source: value.source,
+            binance_rest_base_url: value.binance_rest_base_url,
+            binance_ws_base_url: value.binance_ws_base_url,
+            binance_snapshot_limit: value.binance_snapshot_limit,
             micro_vwap_levels: value.micro_vwap_levels,
             tick_trade_k: value.tick_trade_k,
             contract_entropy_depth: value.contract_entropy_depth,

@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use cli::{Cli, RuntimeConfig};
 use engine::{spawn_router, spawn_symbol_engines};
+use model::{InstrumentSpecRecord, PersistedRecord};
 use publish::RemoteFeaturePublisher;
 use publish::grpc::GrpcFeaturePublisher;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -46,6 +47,22 @@ async fn main() -> Result<()> {
 
     let mut source = source::build_source(&config);
     let source_init = source.init().await.context("source init failed")?;
+    if let Some(storage) = &storage_tx {
+        for (instrument, spec) in &source_init.instrument_specs {
+            if storage
+                .send(PersistedRecord::InstrumentSpec(InstrumentSpecRecord {
+                    exchange: config.exchange.clone(),
+                    instrument: instrument.clone(),
+                    tick_size: spec.tick_size,
+                }))
+                .await
+                .is_err()
+            {
+                warn!("failed to persist instrument specs because storage channel is closed");
+                break;
+            }
+        }
+    }
     let (symbol_txs, mut symbol_handles) = spawn_symbol_engines(
         &config,
         source_init.instrument_specs,

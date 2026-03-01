@@ -1,3 +1,4 @@
+pub mod binance_spot;
 pub mod mock;
 
 use std::collections::HashMap;
@@ -30,6 +31,13 @@ pub fn build_source(config: &RuntimeConfig) -> Box<dyn MarketDataSource> {
         SourceKind::Mock => Box::new(mock::MockSource::new(
             config.exchange.clone(),
             config.symbols.clone(),
+        )),
+        SourceKind::BinanceSpot => Box::new(binance_spot::BinanceSpotSource::new(
+            config.exchange.clone(),
+            config.symbols.clone(),
+            config.binance_rest_base_url.clone(),
+            config.binance_ws_base_url.clone(),
+            config.binance_snapshot_limit,
         )),
     }
 }
