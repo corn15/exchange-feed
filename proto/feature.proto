@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+package exchangefeed.v1;
+
+message SubscribeFeaturesRequest {
+  repeated string instruments = 1;
+}
+
+message FeatureUpdate {
+  string exchange = 1;
+  string instrument = 2;
+  uint64 seq = 3;
+  int64 ts_recv_ms = 4;
+  int64 ts_exch_ms = 5;
+  bool has_ts_exch_ms = 6;
+  double mid_price = 7;
+  bool has_mid_price = 8;
+  double micro_price = 9;
+  bool has_micro_price = 10;
+  double tick_intensity = 11;
+  bool has_tick_intensity = 12;
+  double sample_entropy = 13;
+  bool has_sample_entropy = 14;
+  double permutation_entropy = 15;
+  bool has_permutation_entropy = 16;
+  double contract_price_entropy = 17;
+  bool has_contract_price_entropy = 18;
+  double hurst_exponent = 19;
+  bool has_hurst_exponent = 20;
+  double microprice_divergence = 21;
+  bool has_microprice_divergence = 22;
+}
+
+service FeatureStreamService {
+  rpc SubscribeFeatures(SubscribeFeaturesRequest) returns (stream FeatureUpdate);
+}

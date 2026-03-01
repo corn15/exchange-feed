@@ -1,0 +1,111 @@
+mod cli;
+mod engine;
+mod feature_calc;
+mod instrument;
+mod model;
+mod order_book;
+mod publish;
+mod source;
+mod storage;
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use cli::{Cli, RuntimeConfig};
+use engine::{spawn_router, spawn_symbol_engines};
+use publish::RemoteFeaturePublisher;
+use publish::grpc::GrpcFeaturePublisher;
+use tokio::sync::{broadcast, mpsc, watch};
+use tracing::{error, info, warn};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    init_tracing();
+
+    let cli = Cli::parse();
+    let config = RuntimeConfig::try_from(cli)?;
+
+    if config.enable_tui {
+        warn!("--enable-tui is set but TUI is not implemented in this v0 skeleton");
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (feature_tx, _) = broadcast::channel(config.feature_broadcast_capacity);
+    let (event_tx, event_rx) = mpsc::channel(config.event_channel_capacity);
+
+    let storage_tx = if let Some(path) = config.store_path.clone() {
+        Some(storage::spawn_storage_writer(
+            path,
+            config.storage_channel_capacity,
+            shutdown_rx.clone(),
+        ))
+    } else {
+        None
+    };
+
+    let mut source = source::build_source(&config);
+    let source_init = source.init().await.context("source init failed")?;
+    let (symbol_txs, mut symbol_handles) = spawn_symbol_engines(
+        &config,
+        source_init.instrument_specs,
+        feature_tx.clone(),
+        storage_tx.clone(),
+        shutdown_rx.clone(),
+    )?;
+    let router_handle = spawn_router(event_rx, symbol_txs, shutdown_rx.clone());
+
+    let source_handle = tokio::spawn(source.run(event_tx, shutdown_rx.clone()));
+
+    let remote_handle = if config.enable_remote {
+        let publisher: Arc<dyn RemoteFeaturePublisher> = Arc::new(
+            GrpcFeaturePublisher::new(config.grpc_bind, feature_tx.clone())
+                .context("invalid --grpc-bind address")?,
+        );
+        Some(tokio::spawn(publisher.run(shutdown_rx.clone())))
+    } else {
+        None
+    };
+
+    info!(
+        exchange = %config.exchange,
+        symbols = ?config.symbols,
+        "exchange-feed started"
+    );
+
+    tokio::signal::ctrl_c()
+        .await
+        .context("failed waiting for ctrl-c")?;
+    info!("shutdown signal received");
+    let _ = shutdown_tx.send(true);
+
+    if let Err(err) = source_handle.await {
+        error!(error = %err, "source task join failed");
+    }
+    if let Err(err) = router_handle.await {
+        error!(error = %err, "router task join failed");
+    }
+    while let Some(handle) = symbol_handles.pop() {
+        if let Err(err) = handle.await {
+            error!(error = %err, "symbol engine task join failed");
+        }
+    }
+    if let Some(handle) = remote_handle {
+        if let Err(err) = handle.await {
+            error!(error = %err, "grpc publisher task join failed");
+        }
+    }
+
+    Ok(())
+}
+
+fn init_tracing() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "exchange_feed=info,tower=warn".into()),
+        )
+        .with_target(false)
+        .compact()
+        .init();
+}
