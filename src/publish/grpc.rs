@@ -2,15 +2,16 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use futures_util::Stream;
-use tokio::sync::{broadcast, mpsc, watch};
-use tokio_stream::wrappers::ReceiverStream;
+use futures_util::{Stream, StreamExt};
+use tokio::sync::{broadcast, watch};
+use tokio_stream::wrappers::BroadcastStream;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::model::FeatureSnapshot;
 use crate::publish::RemoteFeaturePublisher;
@@ -21,6 +22,8 @@ pub mod pb {
 
 type FeatureResultStream =
     Pin<Box<dyn Stream<Item = std::result::Result<pb::FeatureUpdate, Status>> + Send>>;
+
+static NEXT_SUBSCRIBE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct GrpcFeaturePublisher {
     bind_addr: SocketAddr,
@@ -72,35 +75,45 @@ impl pb::feature_stream_service_server::FeatureStreamService for FeatureStreamSe
         &self,
         request: Request<pb::SubscribeFeaturesRequest>,
     ) -> Result<Response<Self::SubscribeFeaturesStream>, Status> {
+        let subscribe_id = NEXT_SUBSCRIBE_ID.fetch_add(1, Ordering::Relaxed);
         let filter: HashSet<String> = request
             .into_inner()
             .instruments
             .into_iter()
             .map(|s| s.to_ascii_uppercase())
             .collect();
-        let mut feature_rx = self.feature_tx.subscribe();
-        let (tx, rx) = mpsc::channel(1024);
-
-        tokio::spawn(async move {
-            loop {
-                match feature_rx.recv().await {
-                    Ok(snapshot) => {
-                        if !filter.is_empty()
-                            && !filter.contains(&snapshot.instrument.to_ascii_uppercase())
-                        {
-                            continue;
-                        }
-                        if tx.send(Ok(map_feature(snapshot))).await.is_err() {
-                            break;
-                        }
+        info!(
+            subscribe_id,
+            filter_size = filter.len(),
+            "grpc feature subscribe started"
+        );
+        let mut lagged_total = 0_u64;
+        let mut next_lag_log = 1_u64;
+        let stream = BroadcastStream::new(self.feature_tx.subscribe()).filter_map(move |value| {
+            let result = match value {
+                Ok(snapshot) => {
+                    if !filter.is_empty()
+                        && !filter.contains(&snapshot.instrument.to_ascii_uppercase())
+                    {
+                        return std::future::ready(None);
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Some(Ok(map_feature(snapshot)))
                 }
-            }
+                Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(count)) => {
+                    lagged_total = lagged_total.saturating_add(count);
+                    if lagged_total >= next_lag_log {
+                        warn!(
+                            subscribe_id,
+                            lagged_total, "grpc subscriber is slow; dropped intermediate updates"
+                        );
+                        next_lag_log = next_lag_log.saturating_mul(2).max(1);
+                    }
+                    None
+                }
+            };
+            std::future::ready(result)
         });
-
-        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        Ok(Response::new(Box::pin(stream)))
     }
 }
 
