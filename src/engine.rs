@@ -9,7 +9,9 @@ use tracing::{debug, warn};
 use crate::cli::RuntimeConfig;
 use crate::feature_calc::{FeatureComputer, FeatureConfig};
 use crate::instrument::InstrumentSpec;
-use crate::model::{FeatureSnapshot, MarketEvent, MarketEventKind, PersistedRecord};
+use crate::model::{
+    FeatureSnapshot, MarketEvent, MarketEventKind, PersistedRecord, TuiBookSnapshot,
+};
 use crate::order_book::L2OrderBook;
 
 pub fn spawn_symbol_engines(
@@ -17,6 +19,8 @@ pub fn spawn_symbol_engines(
     instrument_specs: HashMap<String, InstrumentSpec>,
     feature_tx: broadcast::Sender<FeatureSnapshot>,
     storage_tx: Option<mpsc::Sender<PersistedRecord>>,
+    tui_tx: Option<broadcast::Sender<TuiBookSnapshot>>,
+    tui_depth_levels: usize,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(
     HashMap<String, mpsc::Sender<MarketEvent>>,
@@ -42,6 +46,7 @@ pub fn spawn_symbol_engines(
             tokio::time::interval(Duration::from_secs_f64(1.0 / config.publish_hz.max(0.1)));
         let feature_tx = feature_tx.clone();
         let storage_tx = storage_tx.clone();
+        let tui_tx = tui_tx.clone();
         let exchange = config.exchange.clone();
         let symbol = symbol.clone();
         let feature_cfg = FeatureConfig {
@@ -55,7 +60,7 @@ pub fn spawn_symbol_engines(
 
         let handle = tokio::spawn(async move {
             let mut book = L2OrderBook::default();
-            let mut features = FeatureComputer::new(feature_cfg);
+            let mut features = FeatureComputer::new(feature_cfg, exchange.clone(), symbol.clone());
             let mut seq: u64 = 0;
 
             loop {
@@ -69,8 +74,20 @@ pub fn spawn_symbol_engines(
                         features.recompute_heavy_features(&book);
                     }
                     _ = publish_tick.tick() => {
-                        let snapshot = features.snapshot(&exchange, &symbol, seq);
-                        let _ = feature_tx.send(snapshot);
+                        let feature_snapshot = features.snapshot(seq);
+                        let ts_recv_ms = feature_snapshot.ts_recv_ms;
+                        let _ = feature_tx.send(feature_snapshot);
+                        if let Some(tui_tx) = &tui_tx {
+                            let (bids, asks) = book.top_levels(tui_depth_levels);
+                            let _ = tui_tx.send(TuiBookSnapshot {
+                                exchange: exchange.clone(),
+                                instrument: symbol.clone(),
+                                seq,
+                                ts_recv_ms,
+                                bids,
+                                asks,
+                            });
+                        }
                     }
                     maybe_event = rx.recv() => {
                         let event = match maybe_event {

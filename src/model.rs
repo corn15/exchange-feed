@@ -59,6 +59,16 @@ pub struct FeatureSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TuiBookSnapshot {
+    pub exchange: String,
+    pub instrument: String,
+    pub seq: u64,
+    pub ts_recv_ms: i64,
+    pub bids: Vec<PriceLevel>,
+    pub asks: Vec<PriceLevel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstrumentSpecRecord {
     pub exchange: String,
     pub instrument: String,

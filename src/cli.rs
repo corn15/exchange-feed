@@ -43,6 +43,8 @@ pub struct Cli {
     pub per_symbol_channel_capacity: usize,
     #[arg(long, default_value_t = 4096)]
     pub feature_broadcast_capacity: usize,
+    #[arg(long, default_value_t = 2048)]
+    pub tui_broadcast_capacity: usize,
     #[arg(long, default_value_t = 32768)]
     pub storage_channel_capacity: usize,
     #[arg(long)]
@@ -51,6 +53,8 @@ pub struct Cli {
     pub grpc_bind: SocketAddr,
     #[arg(long)]
     pub enable_tui: bool,
+    #[arg(long, default_value_t = 20)]
+    pub tui_depth_levels: usize,
     #[arg(long)]
     pub store_path: Option<PathBuf>,
 }
@@ -79,10 +83,12 @@ pub struct RuntimeConfig {
     pub event_channel_capacity: usize,
     pub per_symbol_channel_capacity: usize,
     pub feature_broadcast_capacity: usize,
+    pub tui_broadcast_capacity: usize,
     pub storage_channel_capacity: usize,
     pub enable_remote: bool,
     pub grpc_bind: SocketAddr,
     pub enable_tui: bool,
+    pub tui_depth_levels: usize,
     pub store_path: Option<PathBuf>,
 }
 
@@ -114,6 +120,9 @@ impl TryFrom<Cli> for RuntimeConfig {
         if value.binance_snapshot_limit == 0 || value.binance_snapshot_limit > 5000 {
             bail!("--binance-snapshot-limit must be in [1, 5000]");
         }
+        if value.tui_depth_levels == 0 {
+            bail!("--tui-depth-levels must be > 0");
+        }
 
         Ok(Self {
             exchange: value.exchange,
@@ -136,10 +145,12 @@ impl TryFrom<Cli> for RuntimeConfig {
             event_channel_capacity: value.event_channel_capacity,
             per_symbol_channel_capacity: value.per_symbol_channel_capacity,
             feature_broadcast_capacity: value.feature_broadcast_capacity,
+            tui_broadcast_capacity: value.tui_broadcast_capacity,
             storage_channel_capacity: value.storage_channel_capacity,
             enable_remote: value.enable_remote,
             grpc_bind: value.grpc_bind,
             enable_tui: value.enable_tui,
+            tui_depth_levels: value.tui_depth_levels,
             store_path: value.store_path,
         })
     }

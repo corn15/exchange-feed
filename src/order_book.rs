@@ -58,6 +58,29 @@ impl L2OrderBook {
         volumes
     }
 
+    pub fn top_levels(&self, depth_per_side: usize) -> (Vec<PriceLevel>, Vec<PriceLevel>) {
+        let bids = self
+            .bids
+            .iter()
+            .rev()
+            .take(depth_per_side)
+            .map(|(price_ticks, size)| PriceLevel {
+                price_ticks: *price_ticks,
+                size: *size,
+            })
+            .collect();
+        let asks = self
+            .asks
+            .iter()
+            .take(depth_per_side)
+            .map(|(price_ticks, size)| PriceLevel {
+                price_ticks: *price_ticks,
+                size: *size,
+            })
+            .collect();
+        (bids, asks)
+    }
+
     fn apply_updates(side: &mut BTreeMap<i64, f64>, levels: &[PriceLevel]) {
         for level in levels {
             if level.size <= 0.0 {

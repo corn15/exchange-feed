@@ -24,6 +24,8 @@ struct HeavyFeatures {
 #[derive(Debug)]
 pub struct FeatureComputer {
     cfg: FeatureConfig,
+    exchange: String,
+    instrument: String,
     mid_prices: VecDeque<f64>,
     trade_timestamps_ms: VecDeque<i64>,
     latest_ts_recv_ms: i64,
@@ -35,9 +37,11 @@ pub struct FeatureComputer {
 }
 
 impl FeatureComputer {
-    pub fn new(cfg: FeatureConfig) -> Self {
+    pub fn new(cfg: FeatureConfig, exchange: String, instrument: String) -> Self {
         Self {
             cfg,
+            exchange,
+            instrument,
             mid_prices: VecDeque::new(),
             trade_timestamps_ms: VecDeque::new(),
             latest_ts_recv_ms: 0,
@@ -105,10 +109,10 @@ impl FeatureComputer {
             contract_price_entropy(book, self.cfg.contract_entropy_depth);
     }
 
-    pub fn snapshot(&self, exchange: &str, instrument: &str, seq: u64) -> FeatureSnapshot {
+    pub fn snapshot(&self, seq: u64) -> FeatureSnapshot {
         FeatureSnapshot {
-            exchange: exchange.to_string(),
-            instrument: instrument.to_string(),
+            exchange: self.exchange.clone(),
+            instrument: self.instrument.clone(),
             seq,
             ts_recv_ms: self.latest_ts_recv_ms,
             ts_exch_ms: self.latest_ts_exch_ms,
