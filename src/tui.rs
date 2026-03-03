@@ -196,10 +196,47 @@ fn draw_ui(
 
     let asks = book.map(|value| value.asks.as_slice()).unwrap_or(&[]);
     let bids = book.map(|value| value.bids.as_slice()).unwrap_or(&[]);
+    let mut max_visible_size = 0.0_f64;
+    for idx in 0..depth_levels {
+        if let Some(level) = asks.get(idx) {
+            if level.size.is_finite() && level.size > max_visible_size {
+                max_visible_size = level.size;
+            }
+        }
+        if let Some(level) = bids.get(idx) {
+            if level.size.is_finite() && level.size > max_visible_size {
+                max_visible_size = level.size;
+            }
+        }
+    }
+
+    // Compute bar width from current panel width. Common scaling across bid/ask uses max_visible_size.
+    let book_inner_width = content[0].width.saturating_sub(2);
+    let price_col_w = 15_u16;
+    let size_col_w = 12_u16;
+    let spacing_total = 5_u16; // 6 columns -> 5 gaps (Table::column_spacing is 1)
+    let fixed = price_col_w * 2 + size_col_w * 2 + spacing_total;
+    let available = book_inner_width.saturating_sub(fixed);
+    let bar_col_w = available / 2;
+
     let mut rows = Vec::with_capacity(depth_levels);
     for idx in 0..depth_levels {
         let ask = asks.get(idx);
         let bid = bids.get(idx);
+        let ask_bar = render_size_heatbar(
+            ask.map(|level| level.size),
+            max_visible_size,
+            bar_col_w as usize,
+            true,
+            HeatSide::Ask,
+        );
+        let bid_bar = render_size_heatbar(
+            bid.map(|level| level.size),
+            max_visible_size,
+            bar_col_w as usize,
+            false,
+            HeatSide::Bid,
+        );
         rows.push(Row::new(vec![
             Cell::from(
                 ask.map(|level| format_price(level, tick_size))
@@ -209,12 +246,14 @@ fn draw_ui(
                 ask.map(|level| format!("{:.6}", level.size))
                     .unwrap_or_else(|| "-".to_string()),
             ),
+            Cell::from(ask_bar),
+            Cell::from(bid_bar),
             Cell::from(
-                bid.map(|level| format_price(level, tick_size))
+                bid.map(|level| format!("{:.6}", level.size))
                     .unwrap_or_else(|| "-".to_string()),
             ),
             Cell::from(
-                bid.map(|level| format!("{:.6}", level.size))
+                bid.map(|level| format_price(level, tick_size))
                     .unwrap_or_else(|| "-".to_string()),
             ),
         ]));
@@ -223,10 +262,12 @@ fn draw_ui(
     let book_table = Table::new(
         rows,
         [
-            Constraint::Length(15),
-            Constraint::Length(14),
-            Constraint::Length(15),
-            Constraint::Length(14),
+            Constraint::Length(price_col_w),
+            Constraint::Length(size_col_w),
+            Constraint::Length(bar_col_w),
+            Constraint::Length(bar_col_w),
+            Constraint::Length(size_col_w),
+            Constraint::Length(price_col_w),
         ],
     )
     .header(Row::new(vec![
@@ -243,13 +284,25 @@ fn draw_ui(
                 .add_modifier(Modifier::BOLD),
         )),
         Cell::from(Span::styled(
-            "Bid Px",
+            "Ask",
+            Style::default()
+                .fg(Color::LightRed)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Cell::from(Span::styled(
+            "Bid",
             Style::default()
                 .fg(Color::LightGreen)
                 .add_modifier(Modifier::BOLD),
         )),
         Cell::from(Span::styled(
             "Bid Sz",
+            Style::default()
+                .fg(Color::LightGreen)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Cell::from(Span::styled(
+            "Bid Px",
             Style::default()
                 .fg(Color::LightGreen)
                 .add_modifier(Modifier::BOLD),
@@ -353,6 +406,63 @@ fn render_symbols_line(symbols: &[String], selected_symbol_idx: usize) -> Line<'
 
 fn format_price(level: &PriceLevel, tick_size: f64) -> String {
     format!("{:.8}", (level.price_ticks as f64) * tick_size)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HeatSide {
+    Ask,
+    Bid,
+}
+
+fn heat_color(side: HeatSide, ratio: f64) -> Color {
+    let ratio = ratio.clamp(0.0, 1.0);
+    // Muted palette for dark terminals (avoid neon pure red/green backgrounds).
+    let (base_r, base_g, base_b) = (28.0_f64, 28.0_f64, 28.0_f64);
+    let (target_r, target_g, target_b) = match side {
+        HeatSide::Ask => (150.0, 70.0, 70.0),  // muted brick
+        HeatSide::Bid => (70.0, 150.0, 105.0), // muted green/teal
+    };
+    let r = base_r + (target_r - base_r) * ratio;
+    let g = base_g + (target_g - base_g) * ratio;
+    let b = base_b + (target_b - base_b) * ratio;
+    Color::Rgb(r.round() as u8, g.round() as u8, b.round() as u8)
+}
+
+fn render_size_heatbar(
+    size: Option<f64>,
+    max_size: f64,
+    width: usize,
+    align_right: bool,
+    side: HeatSide,
+) -> Line<'static> {
+    if width == 0 {
+        return Line::from("");
+    }
+    if !(max_size.is_finite() && max_size > 0.0) {
+        return Line::from(" ".repeat(width));
+    }
+    let Some(size) = size else {
+        return Line::from(" ".repeat(width));
+    };
+    if !(size.is_finite() && size > 0.0) {
+        return Line::from(" ".repeat(width));
+    }
+    let ratio = (size / max_size).clamp(0.0, 1.0);
+    let mut filled = ((ratio * width as f64).round() as usize).min(width);
+    if ratio > 0.0 {
+        filled = filled.max(1);
+    }
+    let empty = width.saturating_sub(filled);
+    let pad = Span::raw(" ".repeat(empty));
+    let fill = Span::styled(
+        " ".repeat(filled),
+        Style::default().bg(heat_color(side, ratio)),
+    );
+    if align_right {
+        Line::from(vec![pad, fill])
+    } else {
+        Line::from(vec![fill, pad])
+    }
 }
 
 fn fmt_opt_f64(value: Option<f64>) -> String {
