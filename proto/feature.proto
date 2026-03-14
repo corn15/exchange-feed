@@ -17,18 +17,26 @@ message FeatureUpdate {
   bool has_mid_price = 8;
   double micro_price = 9;
   bool has_micro_price = 10;
-  double tick_intensity = 11;
-  bool has_tick_intensity = 12;
-  double sample_entropy = 13;
-  bool has_sample_entropy = 14;
-  double permutation_entropy = 15;
-  bool has_permutation_entropy = 16;
-  double contract_price_entropy = 17;
-  bool has_contract_price_entropy = 18;
-  double hurst_exponent = 19;
-  bool has_hurst_exponent = 20;
-  double microprice_divergence = 21;
-  bool has_microprice_divergence = 22;
+  double best_bid_price = 11;
+  bool has_best_bid_price = 12;
+  double best_ask_price = 13;
+  bool has_best_ask_price = 14;
+  double tick_intensity = 15;
+  bool has_tick_intensity = 16;
+  double sample_entropy = 17;
+  bool has_sample_entropy = 18;
+  double permutation_entropy = 19;
+  bool has_permutation_entropy = 20;
+  double contract_price_entropy = 21;
+  bool has_contract_price_entropy = 22;
+  double hurst_exponent = 23;
+  bool has_hurst_exponent = 24;
+  double microprice_divergence = 25;
+  bool has_microprice_divergence = 26;
+  double bid_vwap_price = 27;
+  bool has_bid_vwap_price = 28;
+  double ask_vwap_price = 29;
+  bool has_ask_vwap_price = 30;
 }
 
 service FeatureStreamService {

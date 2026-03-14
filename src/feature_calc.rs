@@ -32,6 +32,10 @@ pub struct FeatureComputer {
     latest_ts_exch_ms: Option<i64>,
     mid_price: Option<f64>,
     micro_price: Option<f64>,
+    best_bid_price: Option<f64>,
+    best_ask_price: Option<f64>,
+    bid_vwap_price: Option<f64>,
+    ask_vwap_price: Option<f64>,
     microprice_divergence: Option<f64>,
     heavy: HeavyFeatures,
 }
@@ -48,6 +52,10 @@ impl FeatureComputer {
             latest_ts_exch_ms: None,
             mid_price: None,
             micro_price: None,
+            best_bid_price: None,
+            best_ask_price: None,
+            bid_vwap_price: None,
+            ask_vwap_price: None,
             microprice_divergence: None,
             heavy: HeavyFeatures::default(),
         }
@@ -65,9 +73,13 @@ impl FeatureComputer {
             _ => None,
         };
         self.mid_price = mid_ticks.map(|ticks| ticks * self.cfg.tick_size);
+        self.best_bid_price = best_bid.map(|level| (level.price_ticks as f64) * self.cfg.tick_size);
+        self.best_ask_price = best_ask.map(|level| (level.price_ticks as f64) * self.cfg.tick_size);
 
         let bid = book.bid_vwap_ticks_and_size(self.cfg.micro_vwap_levels);
         let ask = book.ask_vwap_ticks_and_size(self.cfg.micro_vwap_levels);
+        self.bid_vwap_price = bid.map(|(ticks, _size)| ticks * self.cfg.tick_size);
+        self.ask_vwap_price = ask.map(|(ticks, _size)| ticks * self.cfg.tick_size);
         let micro_ticks = match (bid, ask) {
             (Some((bid_vwap_ticks, bid_size)), Some((ask_vwap_ticks, ask_size)))
                 if (ask_size + bid_size) > 0.0 =>
@@ -118,6 +130,10 @@ impl FeatureComputer {
             ts_exch_ms: self.latest_ts_exch_ms,
             mid_price: self.mid_price,
             micro_price: self.micro_price,
+            best_bid_price: self.best_bid_price,
+            best_ask_price: self.best_ask_price,
+            bid_vwap_price: self.bid_vwap_price,
+            ask_vwap_price: self.ask_vwap_price,
             tick_intensity: self.tick_intensity(),
             sample_entropy: self.heavy.sample_entropy,
             permutation_entropy: self.heavy.permutation_entropy,
