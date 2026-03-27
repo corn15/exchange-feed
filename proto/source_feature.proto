@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package exchangefeed.internal.v1;
+
+import "feature.proto";
+
+message SourceOrdering {
+  uint64 book_update_id = 1;
+  bool has_book_update_id = 2;
+  int64 book_ts_exch_ms = 3;
+  bool has_book_ts_exch_ms = 4;
+
+  uint64 trade_agg_id = 5;
+  bool has_trade_agg_id = 6;
+  int64 trade_ts_exch_ms = 7;
+  bool has_trade_ts_exch_ms = 8;
+
+  uint64 heavy_base_book_update_id = 9;
+  bool has_heavy_base_book_update_id = 10;
+  int64 heavy_base_ts_exch_ms = 11;
+  bool has_heavy_base_ts_exch_ms = 12;
+}
+
+message SourceFeatureUpdate {
+  exchangefeed.v1.FeatureUpdate feature = 1;
+  SourceOrdering ordering = 2;
+}
+
+service SourceFeatureStreamService {
+  rpc SubscribeSourceFeatures(exchangefeed.v1.SubscribeFeaturesRequest) returns (stream SourceFeatureUpdate);
+}

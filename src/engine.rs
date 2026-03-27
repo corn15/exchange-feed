@@ -10,14 +10,15 @@ use crate::cli::RuntimeConfig;
 use crate::feature_calc::{FeatureComputer, FeatureConfig};
 use crate::instrument::InstrumentSpec;
 use crate::model::{
-    FeatureSnapshot, MarketEvent, MarketEventKind, PersistedRecord, TuiBookSnapshot,
+    BookFreshness, FeatureOrdering, MarketEvent, MarketEventKind, PersistedRecord,
+    PublishedFeature, TradeFreshness, TuiBookSnapshot,
 };
 use crate::order_book::L2OrderBook;
 
 pub fn spawn_symbol_engines(
     config: &RuntimeConfig,
     instrument_specs: HashMap<String, InstrumentSpec>,
-    feature_tx: broadcast::Sender<FeatureSnapshot>,
+    feature_tx: broadcast::Sender<PublishedFeature>,
     storage_tx: Option<mpsc::Sender<PersistedRecord>>,
     tui_tx: Option<broadcast::Sender<TuiBookSnapshot>>,
     tui_depth_levels: usize,
@@ -62,6 +63,9 @@ pub fn spawn_symbol_engines(
             let mut book = L2OrderBook::default();
             let mut features = FeatureComputer::new(feature_cfg, exchange.clone(), symbol.clone());
             let mut seq: u64 = 0;
+            let mut book_freshness: Option<BookFreshness> = None;
+            let mut trade_freshness: Option<TradeFreshness> = None;
+            let mut heavy_freshness = None;
 
             loop {
                 tokio::select! {
@@ -72,11 +76,24 @@ pub fn spawn_symbol_engines(
                     }
                     _ = heavy_tick.tick() => {
                         features.recompute_heavy_features(&book);
+                        heavy_freshness = book_freshness.as_ref().map(|freshness| {
+                            crate::model::HeavyFreshness {
+                                base_book_update_id: freshness.update_id,
+                                base_ts_exch_ms: freshness.ts_exch_ms,
+                            }
+                        });
                     }
                     _ = publish_tick.tick() => {
                         let feature_snapshot = features.snapshot(seq);
                         let ts_recv_ms = feature_snapshot.ts_recv_ms;
-                        let _ = feature_tx.send(feature_snapshot);
+                        let _ = feature_tx.send(PublishedFeature {
+                            feature: feature_snapshot,
+                            ordering: FeatureOrdering {
+                                book: book_freshness.clone(),
+                                trade: trade_freshness.clone(),
+                                heavy: heavy_freshness.clone(),
+                            },
+                        });
                         if let Some(tui_tx) = &tui_tx {
                             let (bids, asks) = book.top_levels(tui_depth_levels);
                             let _ = tui_tx.send(TuiBookSnapshot {
@@ -98,6 +115,24 @@ pub fn spawn_symbol_engines(
                         if let Some(storage) = &storage_tx {
                             if storage.send(PersistedRecord::MarketEvent(event.clone())).await.is_err() {
                                 warn!(symbol = %symbol, "storage channel closed");
+                            }
+                        }
+                        match &event.kind {
+                            MarketEventKind::Snapshot { .. } | MarketEventKind::Delta { .. } => {
+                                if let Some(update_id) = event.seq {
+                                    book_freshness = Some(BookFreshness {
+                                        update_id,
+                                        ts_exch_ms: event.ts_exch_ms,
+                                    });
+                                }
+                            }
+                            MarketEventKind::Trade { .. } => {
+                                if let Some(agg_id) = event.seq {
+                                    trade_freshness = Some(TradeFreshness {
+                                        agg_id,
+                                        ts_exch_ms: event.ts_exch_ms,
+                                    });
+                                }
                             }
                         }
                         process_event(&mut book, &mut features, event);

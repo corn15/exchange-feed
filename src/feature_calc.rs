@@ -63,7 +63,7 @@ impl FeatureComputer {
 
     pub fn on_book_update(&mut self, book: &L2OrderBook, ts_recv_ms: i64, ts_exch_ms: Option<i64>) {
         self.latest_ts_recv_ms = ts_recv_ms;
-        self.latest_ts_exch_ms = ts_exch_ms.or(self.latest_ts_exch_ms);
+        self.latest_ts_exch_ms = merge_latest_ts(self.latest_ts_exch_ms, ts_exch_ms);
 
         let (best_bid, best_ask) = book.best_bid_ask();
         let mid_ticks = match (best_bid.as_ref(), best_ask.as_ref()) {
@@ -104,7 +104,7 @@ impl FeatureComputer {
 
     pub fn on_trade(&mut self, ts_recv_ms: i64, ts_exch_ms: Option<i64>) {
         self.latest_ts_recv_ms = ts_recv_ms;
-        self.latest_ts_exch_ms = ts_exch_ms.or(self.latest_ts_exch_ms);
+        self.latest_ts_exch_ms = merge_latest_ts(self.latest_ts_exch_ms, ts_exch_ms);
         let ts = ts_exch_ms.unwrap_or(ts_recv_ms);
         self.trade_timestamps_ms.push_back(ts);
         while self.trade_timestamps_ms.len() > self.cfg.tick_trade_k {
@@ -165,6 +165,14 @@ impl FeatureComputer {
             return None;
         }
         Some(self.trade_timestamps_ms.len() as f64 / (duration_ms as f64 / 1_000.0))
+    }
+}
+
+fn merge_latest_ts(current: Option<i64>, incoming: Option<i64>) -> Option<i64> {
+    match (current, incoming) {
+        (Some(left), Some(right)) => Some(left.max(right)),
+        (None, Some(value)) | (Some(value), None) => Some(value),
+        (None, None) => None,
     }
 }
 

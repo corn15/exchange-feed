@@ -1,0 +1,20 @@
+bind = "0.0.0.0:50052"
+feature_broadcast_capacity = 4096
+
+[[sources]]
+id = "tokyo"
+target = "127.0.0.1:50051"
+instruments = ["BTCUSDT", "ETHUSDT"]
+channel_count = 3
+selection_seconds = 10
+ready_timeout_seconds = 5
+idle_timeout_seconds = 5
+
+[[sources]]
+id = "frankfurt"
+target = "127.0.0.1:50053"
+instruments = ["BTCUSDT", "ETHUSDT"]
+channel_count = 3
+selection_seconds = 10
+ready_timeout_seconds = 5
+idle_timeout_seconds = 5

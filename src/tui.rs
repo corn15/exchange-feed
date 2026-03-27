@@ -18,14 +18,14 @@ use tokio::sync::{broadcast, watch};
 use tracing::info;
 
 use crate::instrument::InstrumentSpec;
-use crate::model::{FeatureSnapshot, PriceLevel, TuiBookSnapshot};
+use crate::model::{FeatureSnapshot, PriceLevel, PublishedFeature, TuiBookSnapshot};
 
 pub async fn run_tui(
     symbols: Vec<String>,
     instrument_specs: HashMap<String, InstrumentSpec>,
     depth_levels: usize,
     refresh_hz: f64,
-    mut feature_rx: broadcast::Receiver<FeatureSnapshot>,
+    mut feature_rx: broadcast::Receiver<PublishedFeature>,
     mut book_rx: broadcast::Receiver<TuiBookSnapshot>,
     mut shutdown_rx: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
@@ -64,7 +64,7 @@ async fn run_tui_loop(
     instrument_specs: HashMap<String, InstrumentSpec>,
     depth_levels: usize,
     refresh_hz: f64,
-    feature_rx: &mut broadcast::Receiver<FeatureSnapshot>,
+    feature_rx: &mut broadcast::Receiver<PublishedFeature>,
     book_rx: &mut broadcast::Receiver<TuiBookSnapshot>,
     shutdown_rx: &mut watch::Receiver<bool>,
     shutdown_tx: &watch::Sender<bool>,
@@ -86,7 +86,8 @@ async fn run_tui_loop(
             maybe_snapshot = feature_rx.recv() => {
                 match maybe_snapshot {
                     Ok(snapshot) => {
-                        features_by_symbol.insert(snapshot.instrument.clone(), snapshot);
+                        features_by_symbol
+                            .insert(snapshot.feature.instrument.clone(), snapshot.feature);
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,

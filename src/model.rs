@@ -1,19 +1,19 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PriceLevel {
     pub price_ticks: i64,
     pub size: f64,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TradeSide {
     Buy,
     Sell,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event_kind", rename_all = "snake_case")]
 pub enum MarketEventKind {
     Snapshot {
@@ -31,7 +31,7 @@ pub enum MarketEventKind {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarketEvent {
     pub exchange: String,
     pub instrument: String,
@@ -41,7 +41,7 @@ pub struct MarketEvent {
     pub kind: MarketEventKind,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FeatureSnapshot {
     pub exchange: String,
     pub instrument: String,
@@ -62,7 +62,7 @@ pub struct FeatureSnapshot {
     pub microprice_divergence: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TuiBookSnapshot {
     pub exchange: String,
     pub instrument: String,
@@ -72,14 +72,45 @@ pub struct TuiBookSnapshot {
     pub asks: Vec<PriceLevel>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookFreshness {
+    pub update_id: u64,
+    pub ts_exch_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TradeFreshness {
+    pub agg_id: u64,
+    pub ts_exch_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeavyFreshness {
+    pub base_book_update_id: u64,
+    pub base_ts_exch_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FeatureOrdering {
+    pub book: Option<BookFreshness>,
+    pub trade: Option<TradeFreshness>,
+    pub heavy: Option<HeavyFreshness>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishedFeature {
+    pub feature: FeatureSnapshot,
+    pub ordering: FeatureOrdering,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstrumentSpecRecord {
     pub exchange: String,
     pub instrument: String,
     pub tick_size: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "record_type", rename_all = "snake_case")]
 pub enum PersistedRecord {
     InstrumentSpec(InstrumentSpecRecord),

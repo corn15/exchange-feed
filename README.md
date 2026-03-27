@@ -37,6 +37,12 @@ Binance Spot + gRPC streaming + storage:
   --store-path /tmp/exchange-feed.jsonl
 ```
 
+Feature aggregator:
+
+```bash
+cargo run --bin feature-aggregator -- --config examples/feature-aggregator.toml
+```
+
 TUI controls:
 
 - `q`: quit (triggers shutdown)
@@ -114,6 +120,7 @@ Enable server:
 Proto:
 
 - `proto/feature.proto` (`exchangefeed.v1.FeatureStreamService/SubscribeFeatures`)
+- `proto/source_feature.proto` (`exchangefeed.internal.v1.SourceFeatureStreamService/SubscribeSourceFeatures`)
 
 Semantics:
 
@@ -121,6 +128,19 @@ Semantics:
   - Intermediate updates may be dropped when the receiver lags.
   - No per-client queue buildup (server won't accumulate latency/memory).
   - Server logs warnings when a subscriber lags (dropped count grows).
+- Feed servers expose both the public feature stream and an internal source stream on the same gRPC port.
+- The internal stream adds ordering metadata for book/trade/heavy feature groups so the aggregator can merge sources without recomputing features.
+
+## Aggregator
+
+`feature-aggregator` connects to multiple feed servers over the internal gRPC stream, selects one healthy channel per upstream target, merges the latest book/trade/heavy groups by watermark, and republishes the public `FeatureUpdate` stream.
+
+Notes:
+
+- Initial client subscription is bootstrapped from the current in-memory cache before live updates begin.
+- Upstream channel selection is per source target and uses the first-arrival winner over a short selection window.
+- If the active upstream channel disconnects or goes idle, the source is reselected.
+- Aggregator config is TOML; see `examples/feature-aggregator.toml`.
 
 ## Storage (JSONL)
 
