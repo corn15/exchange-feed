@@ -23,6 +23,10 @@ pub struct Cli {
     pub binance_ws_base_url: String,
     #[arg(long, default_value_t = 1000)]
     pub binance_snapshot_limit: u16,
+    #[arg(long, default_value = "https://api.coinbase.com")]
+    pub coinbase_rest_base_url: String,
+    #[arg(long, default_value = "wss://advanced-trade-ws.coinbase.com")]
+    pub coinbase_ws_base_url: String,
     #[arg(long, default_value_t = 10)]
     pub micro_vwap_levels: usize,
     #[arg(long, default_value_t = 500)]
@@ -63,6 +67,7 @@ pub struct Cli {
 pub enum SourceKind {
     Mock,
     BinanceSpot,
+    CoinbaseSpot,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +78,8 @@ pub struct RuntimeConfig {
     pub binance_rest_base_url: String,
     pub binance_ws_base_url: String,
     pub binance_snapshot_limit: u16,
+    pub coinbase_rest_base_url: String,
+    pub coinbase_ws_base_url: String,
     pub micro_vwap_levels: usize,
     pub tick_trade_k: usize,
     pub contract_entropy_depth: usize,
@@ -135,6 +142,8 @@ impl TryFrom<Cli> for RuntimeConfig {
             binance_rest_base_url: value.binance_rest_base_url,
             binance_ws_base_url: value.binance_ws_base_url,
             binance_snapshot_limit: value.binance_snapshot_limit,
+            coinbase_rest_base_url: value.coinbase_rest_base_url,
+            coinbase_ws_base_url: value.coinbase_ws_base_url,
             micro_vwap_levels: value.micro_vwap_levels,
             tick_trade_k: value.tick_trade_k,
             contract_entropy_depth: value.contract_entropy_depth,

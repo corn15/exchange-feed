@@ -8,6 +8,7 @@ pub struct PriceLevel {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+// Normalized trade side uses aggressor/taker semantics.
 pub enum TradeSide {
     Buy,
     Sell,

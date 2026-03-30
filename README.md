@@ -3,6 +3,7 @@
 L2 order book + feature engine (multi-symbol) with:
 
 - Binance Spot adapter (`depth@100ms` + `aggTrade`)
+- Coinbase Spot adapter (`level2` + `market_trades`)
 - Strategy-facing aggregated `FeatureSnapshot` stream (local + cross-region via gRPC streaming)
 - Local TUI visualization (top-N book + features)
 - Append-only JSONL storage for deterministic replay/rebuild (MarketEvent-driven)
@@ -37,6 +38,18 @@ Binance Spot + gRPC streaming + storage:
   --store-path /tmp/exchange-feed.jsonl
 ```
 
+Coinbase Spot + gRPC streaming + storage:
+
+```bash
+./target/release/exchange-feed \
+  --source coinbase-spot \
+  --exchange coinbase \
+  --symbols BTCUSD \
+  --enable-remote \
+  --grpc-bind 0.0.0.0:50051 \
+  --store-path /tmp/exchange-feed-coinbase.jsonl
+```
+
 TUI controls:
 
 - `q`: quit (triggers shutdown)
@@ -60,6 +73,7 @@ Canonical price key is `price_ticks: i64` (tick index).
 - `tick_size` is resolved per instrument during `source.init()`:
   - `mock`: fixed `tick_size = 0.01`
   - `binance-spot`: from `exchangeInfo` `PRICE_FILTER.tickSize`
+  - `coinbase-spot`: from public product metadata `price_increment`
 
 ### MarketEvent
 
@@ -144,11 +158,12 @@ Notes:
 
 Key flags:
 
-- `--source [mock|binance-spot]`
+- `--source [mock|binance-spot|coinbase-spot]`
 - `--symbols BTCUSDT,ETHUSDT,...` (up to ~20 symbols is the intended scale for v0)
 - `--publish-hz` (feature publish rate; default `10 Hz`)
 - `--heavy-feature-hz` (heavy recompute rate; default `10 Hz`)
 - `--binance-snapshot-limit` (REST depth snapshot size; default `1000`)
+- `--coinbase-rest-base-url` / `--coinbase-ws-base-url`
 - `--enable-remote` / `--grpc-bind`
 - `--enable-tui` / `--tui-depth-levels` (default `20`)
 - `--store-path`
