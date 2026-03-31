@@ -6,7 +6,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
 
-use crate::cli::{RuntimeConfig, SourceKind};
+use crate::config::{ActiveSourceConfig, RuntimeConfig};
 use crate::model::SourceEvent;
 
 #[async_trait]
@@ -19,24 +19,39 @@ pub trait MarketDataSource: Send {
     ) -> Result<()>;
 }
 
-pub fn build_source(config: &RuntimeConfig) -> Box<dyn MarketDataSource> {
-    match config.source {
-        SourceKind::Mock => Box::new(mock::MockSource::new(
-            config.exchange.clone(),
-            config.symbols.clone(),
+pub fn build_source(config: &RuntimeConfig) -> Result<Box<dyn MarketDataSource>> {
+    let source: Box<dyn MarketDataSource> = match &config.source {
+        ActiveSourceConfig::Mock { symbols } => Box::new(mock::MockSource::new(
+            config.exchange().to_string(),
+            symbols.clone(),
         )),
-        SourceKind::BinanceSpot => Box::new(binance_spot::BinanceSpotSource::new(
-            config.exchange.clone(),
-            config.symbols.clone(),
-            config.binance_rest_base_url.clone(),
-            config.binance_ws_base_url.clone(),
-            config.binance_snapshot_limit,
+        ActiveSourceConfig::BinanceSpot {
+            symbols,
+            rest_base_url,
+            ws_base_url,
+            snapshot_limit,
+        } => Box::new(binance_spot::BinanceSpotSource::new(
+            config.exchange().to_string(),
+            symbols.clone(),
+            rest_base_url.clone(),
+            ws_base_url.clone(),
+            *snapshot_limit,
         )),
-        SourceKind::CoinbaseSpot => Box::new(coinbase_spot::CoinbaseSpotSource::new(
-            config.exchange.clone(),
-            config.symbols.clone(),
-            config.coinbase_rest_base_url.clone(),
-            config.coinbase_ws_base_url.clone(),
+        ActiveSourceConfig::CoinbaseSpot {
+            symbols,
+            rest_base_url,
+            ws_base_url,
+        } => Box::new(coinbase_spot::CoinbaseSpotSource::new(
+            config.exchange().to_string(),
+            symbols.clone(),
+            rest_base_url.clone(),
+            ws_base_url.clone(),
         )),
-    }
+        ActiveSourceConfig::Polymarket { .. } => {
+            anyhow::bail!(
+                "source.kind=polymarket is configured but source implementation is not available yet"
+            )
+        }
+    };
+    Ok(source)
 }

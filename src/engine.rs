@@ -6,7 +6,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-use crate::cli::RuntimeConfig;
+use crate::config::RuntimeConfig;
 use crate::feature_calc::{FeatureComputer, FeatureConfig};
 use crate::model::{
     FeatureSnapshot, InstrumentMetadata, MarketEvent, MarketEventKind, PersistedRecord,
@@ -27,25 +27,26 @@ pub fn spawn_symbol_engines(
     let mut symbol_txs = HashMap::new();
     let mut handles = Vec::new();
 
-    for symbol in &config.symbols {
-        let (tx, mut rx) = mpsc::channel::<SourceEvent>(config.per_symbol_channel_capacity);
+    for symbol in config.symbols() {
+        let (tx, mut rx) = mpsc::channel::<SourceEvent>(config.runtime.per_symbol_channel_capacity);
         symbol_txs.insert(symbol.clone(), tx);
 
         let mut shutdown_rx = shutdown_rx.clone();
         let mut heavy_tick = tokio::time::interval(Duration::from_secs_f64(
-            1.0 / config.heavy_feature_hz.max(0.1),
+            1.0 / config.feature.heavy_feature_hz.max(0.1),
         ));
-        let mut publish_tick =
-            tokio::time::interval(Duration::from_secs_f64(1.0 / config.publish_hz.max(0.1)));
+        let mut publish_tick = tokio::time::interval(Duration::from_secs_f64(
+            1.0 / config.feature.publish_hz.max(0.1),
+        ));
         let feature_tx = feature_tx.clone();
         let tui_tx = tui_tx.clone();
-        let exchange = config.exchange.clone();
+        let exchange = config.exchange().to_string();
         let symbol = symbol.clone();
-        let micro_vwap_levels = config.micro_vwap_levels;
-        let tick_trade_k = config.tick_trade_k;
-        let contract_entropy_depth = config.contract_entropy_depth;
-        let mid_buffer_len = config.mid_buffer_len;
-        let heavy_max_samples = config.heavy_max_samples;
+        let micro_vwap_levels = config.feature.micro_vwap_levels;
+        let tick_trade_k = config.feature.tick_trade_k;
+        let contract_entropy_depth = config.feature.contract_entropy_depth;
+        let mid_buffer_len = config.feature.mid_buffer_len;
+        let heavy_max_samples = config.feature.heavy_max_samples;
 
         let handle = tokio::spawn(async move {
             let mut book = L2OrderBook::default();

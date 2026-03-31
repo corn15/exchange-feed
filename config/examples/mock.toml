@@ -1,0 +1,32 @@
+[source]
+kind = "mock"
+
+[source.mock]
+symbols = ["BTCUSDT", "ETHUSDT"]
+
+[feature]
+micro_vwap_levels = 10
+tick_trade_k = 500
+contract_entropy_depth = 200
+heavy_feature_hz = 10.0
+publish_hz = 10.0
+mid_buffer_len = 2048
+heavy_max_samples = 150
+
+[runtime]
+event_channel_capacity = 16384
+per_symbol_channel_capacity = 4096
+feature_broadcast_capacity = 4096
+storage_channel_capacity = 32768
+
+[remote]
+enabled = false
+grpc_bind = "0.0.0.0:50051"
+
+[tui]
+enabled = true
+depth_levels = 20
+broadcast_capacity = 2048
+
+[storage]
+path = "/tmp/exchange-feed-mock.jsonl"

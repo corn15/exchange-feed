@@ -22,32 +22,31 @@ Mock source + TUI:
 
 ```bash
 ./target/release/exchange-feed \
-  --source mock \
-  --symbols BTCUSDT,ETHUSDT \
-  --enable-tui
+  --config config/examples/mock.toml
 ```
 
 Binance Spot + gRPC streaming + storage:
 
 ```bash
 ./target/release/exchange-feed \
-  --source binance-spot \
-  --symbols BTCUSDT \
-  --enable-remote \
-  --grpc-bind 0.0.0.0:50051 \
-  --store-path /tmp/exchange-feed.jsonl
+  --config config/examples/binance.toml
 ```
 
 Coinbase Spot + gRPC streaming + storage:
 
 ```bash
 ./target/release/exchange-feed \
-  --source coinbase-spot \
-  --exchange coinbase \
-  --symbols BTCUSD \
-  --enable-remote \
-  --grpc-bind 0.0.0.0:50051 \
-  --store-path /tmp/exchange-feed-coinbase.jsonl
+  --config config/examples/coinbase.toml
+```
+
+CLI overrides (`toml < cli`):
+
+```bash
+./target/release/exchange-feed \
+  --config config/examples/binance.toml \
+  --remote=false \
+  --tui=true \
+  --store-path /tmp/exchange-feed-override.jsonl
 ```
 
 TUI controls:
@@ -59,7 +58,7 @@ TUI controls:
 
 - One process, one actor per symbol (`single writer`): L2 book + features are updated by one task per symbol.
 - No locks on hot path: ingestion -> router -> per-symbol channel -> per-symbol actor.
-- Heavy features are timer-driven (`--heavy-feature-hz`) to avoid coupling compute cost to feed burstiness.
+- Heavy features are timer-driven (`feature.heavy_feature_hz`) to avoid coupling compute cost to feed burstiness.
 
 See also: `docs/ARCHITECTURE.md`.
 
@@ -110,19 +109,22 @@ Each event includes:
   - Let `(bid_vwap_price, bid_size) = VWAP(top L levels on bid)`
   - Let `(ask_vwap_price, ask_size) = VWAP(top L levels on ask)`
   - `micro = (bid_vwap_price * ask_size + ask_vwap_price * bid_size) / (ask_size + bid_size)`
-  - `L = --micro-vwap-levels` (default `10`)
+  - `L = feature.micro_vwap_levels` (default `10`)
 - `tick_intensity`:
-  - Uses the latest `K = --tick-trade-k` trades (default `500`)
+  - Uses the latest `K = feature.tick_trade_k` trades (default `500`)
   - `intensity = K / (t_last - t_first)` in trades-per-second
   - Trade timestamps prefer `ts_exch_ms`, fallback to `ts_recv_ms`
-- Heavy features are recomputed at `--heavy-feature-hz` (default `10 Hz`).
+- Heavy features are recomputed at `feature.heavy_feature_hz` (default `10 Hz`).
 
 ## Remote Streaming (gRPC)
 
 Enable server:
 
 ```bash
-./target/release/exchange-feed --enable-remote --grpc-bind 0.0.0.0:50051
+./target/release/exchange-feed \
+  --config config/examples/binance.toml \
+  --remote=true \
+  --grpc-bind 0.0.0.0:50051
 ```
 
 Proto:
@@ -141,7 +143,9 @@ Semantics:
 Enable storage:
 
 ```bash
-./target/release/exchange-feed --store-path /tmp/exchange-feed.jsonl
+./target/release/exchange-feed \
+  --config config/examples/binance.toml \
+  --store-path /tmp/exchange-feed.jsonl
 ```
 
 Records are appended as JSON lines (`PersistedRecord`):
@@ -158,15 +162,18 @@ Notes:
 
 Key flags:
 
-- `--source [mock|binance-spot|coinbase-spot]`
-- `--symbols BTCUSDT,ETHUSDT,...` (up to ~20 symbols is the intended scale for v0)
-- `--publish-hz` (feature publish rate; default `10 Hz`)
-- `--heavy-feature-hz` (heavy recompute rate; default `10 Hz`)
-- `--binance-snapshot-limit` (REST depth snapshot size; default `1000`)
-- `--coinbase-rest-base-url` / `--coinbase-ws-base-url`
-- `--enable-remote` / `--grpc-bind`
-- `--enable-tui` / `--tui-depth-levels` (default `20`)
+- `--config <path>` (required)
+- `--remote[=true|false]` (alias: `--enable-remote`)
+- `--tui[=true|false]` (alias: `--enable-tui`)
+- `--grpc-bind <addr>`
 - `--store-path`
+
+Configuration examples:
+
+- `config/examples/mock.toml`
+- `config/examples/binance.toml`
+- `config/examples/coinbase.toml`
+- `config/examples/polymarket.stub.toml` (schema-only in Phase 2)
 
 ## Roadmap
 

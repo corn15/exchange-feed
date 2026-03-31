@@ -1,4 +1,5 @@
 mod cli;
+mod config;
 mod engine;
 mod feature_calc;
 mod model;
@@ -12,7 +13,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use cli::{Cli, RuntimeConfig};
+use cli::Cli;
+use config::RuntimeConfig;
 use engine::{spawn_router, spawn_symbol_engines};
 use publish::RemoteFeaturePublisher;
 use publish::grpc::GrpcFeaturePublisher;
@@ -22,36 +24,36 @@ use tracing::{error, info, warn};
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    init_tracing(cli.enable_tui);
-    let config = RuntimeConfig::try_from(cli)?;
+    let config = RuntimeConfig::from_cli(&cli)?;
+    init_tracing(config.tui.enabled);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (feature_tx, _) = broadcast::channel(config.feature_broadcast_capacity);
-    let (tui_book_tx, tui_book_rx) = if config.enable_tui {
-        let (tx, rx) = broadcast::channel(config.tui_broadcast_capacity);
+    let (feature_tx, _) = broadcast::channel(config.runtime.feature_broadcast_capacity);
+    let (tui_book_tx, tui_book_rx) = if config.tui.enabled {
+        let (tx, rx) = broadcast::channel(config.tui.broadcast_capacity);
         (Some(tx), Some(rx))
     } else {
         (None, None)
     };
-    let (event_tx, event_rx) = mpsc::channel(config.event_channel_capacity);
+    let (event_tx, event_rx) = mpsc::channel(config.runtime.event_channel_capacity);
 
-    let storage_tx = if let Some(path) = config.store_path.clone() {
+    let storage_tx = if let Some(path) = config.storage.path.clone() {
         Some(storage::spawn_storage_writer(
             path,
-            config.storage_channel_capacity,
+            config.storage.channel_capacity,
             shutdown_rx.clone(),
         ))
     } else {
         None
     };
 
-    let mut source = source::build_source(&config);
+    let mut source = source::build_source(&config)?;
     source.init().await.context("source init failed")?;
     let (symbol_txs, mut symbol_handles) = spawn_symbol_engines(
         &config,
         feature_tx.clone(),
         tui_book_tx.clone(),
-        config.tui_depth_levels,
+        config.tui.depth_levels,
         shutdown_rx.clone(),
     )?;
     let router_handle = spawn_router(
@@ -63,9 +65,9 @@ async fn main() -> Result<()> {
 
     let source_handle = tokio::spawn(source.run(event_tx, shutdown_rx.clone()));
 
-    let remote_handle = if config.enable_remote {
+    let remote_handle = if config.remote.enabled {
         let publisher: Arc<dyn RemoteFeaturePublisher> = Arc::new(
-            GrpcFeaturePublisher::new(config.grpc_bind, feature_tx.clone())
+            GrpcFeaturePublisher::new(config.remote.grpc_bind, feature_tx.clone())
                 .context("invalid --grpc-bind address")?,
         );
         Some(tokio::spawn(publisher.run(shutdown_rx.clone())))
@@ -73,12 +75,12 @@ async fn main() -> Result<()> {
         None
     };
 
-    let tui_handle = if config.enable_tui {
+    let tui_handle = if config.tui.enabled {
         match tui_book_rx {
             Some(book_rx) => Some(tokio::spawn(tui::run_tui(
-                config.symbols.clone(),
-                config.tui_depth_levels,
-                config.publish_hz,
+                config.symbols().to_vec(),
+                config.tui.depth_levels,
+                config.feature.publish_hz,
                 feature_tx.subscribe(),
                 book_rx,
                 shutdown_rx.clone(),
@@ -94,8 +96,8 @@ async fn main() -> Result<()> {
     };
 
     info!(
-        exchange = %config.exchange,
-        symbols = ?config.symbols,
+        exchange = %config.exchange(),
+        symbols = ?config.symbols(),
         "exchange-feed started"
     );
 

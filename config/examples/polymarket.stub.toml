@@ -1,0 +1,40 @@
+[source]
+kind = "polymarket"
+
+[source.polymarket]
+selector_poll_sec = 2
+bootstrap_via = "books"
+gamma_base_url = "https://gamma-api.polymarket.com"
+clob_base_url = "https://clob.polymarket.com"
+ws_url = "wss://clob.polymarket.com/ws/market"
+
+[[source.polymarket.streams]]
+instrument = "poly_btc_15m"
+mode = "crypto_time_bucket"
+base = "BTC"
+timeframe = "15m"
+slug_template = "btc-updown-15m-{end_epoch}"
+
+[feature]
+micro_vwap_levels = 10
+tick_trade_k = 500
+contract_entropy_depth = 200
+heavy_feature_hz = 10.0
+publish_hz = 10.0
+mid_buffer_len = 2048
+heavy_max_samples = 150
+
+[runtime]
+event_channel_capacity = 16384
+per_symbol_channel_capacity = 4096
+feature_broadcast_capacity = 4096
+storage_channel_capacity = 32768
+
+[remote]
+enabled = false
+grpc_bind = "0.0.0.0:50051"
+
+[tui]
+enabled = false
+depth_levels = 20
+broadcast_capacity = 2048
