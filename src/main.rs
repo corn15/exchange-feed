@@ -1,7 +1,6 @@
 mod cli;
 mod engine;
 mod feature_calc;
-mod instrument;
 mod model;
 mod order_book;
 mod publish;
@@ -15,7 +14,6 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use cli::{Cli, RuntimeConfig};
 use engine::{spawn_router, spawn_symbol_engines};
-use model::{InstrumentSpecRecord, PersistedRecord};
 use publish::RemoteFeaturePublisher;
 use publish::grpc::GrpcFeaturePublisher;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -48,34 +46,20 @@ async fn main() -> Result<()> {
     };
 
     let mut source = source::build_source(&config);
-    let source_init = source.init().await.context("source init failed")?;
-    let instrument_specs_for_tui = source_init.instrument_specs.clone();
-    if let Some(storage) = &storage_tx {
-        for (instrument, spec) in &source_init.instrument_specs {
-            if storage
-                .send(PersistedRecord::InstrumentSpec(InstrumentSpecRecord {
-                    exchange: config.exchange.clone(),
-                    instrument: instrument.clone(),
-                    tick_size: spec.tick_size,
-                }))
-                .await
-                .is_err()
-            {
-                warn!("failed to persist instrument specs because storage channel is closed");
-                break;
-            }
-        }
-    }
+    source.init().await.context("source init failed")?;
     let (symbol_txs, mut symbol_handles) = spawn_symbol_engines(
         &config,
-        source_init.instrument_specs,
         feature_tx.clone(),
-        storage_tx.clone(),
         tui_book_tx.clone(),
         config.tui_depth_levels,
         shutdown_rx.clone(),
     )?;
-    let router_handle = spawn_router(event_rx, symbol_txs, shutdown_rx.clone());
+    let router_handle = spawn_router(
+        event_rx,
+        symbol_txs,
+        storage_tx.clone(),
+        shutdown_rx.clone(),
+    );
 
     let source_handle = tokio::spawn(source.run(event_tx, shutdown_rx.clone()));
 
@@ -93,7 +77,6 @@ async fn main() -> Result<()> {
         match tui_book_rx {
             Some(book_rx) => Some(tokio::spawn(tui::run_tui(
                 config.symbols.clone(),
-                instrument_specs_for_tui,
                 config.tui_depth_levels,
                 config.publish_hz,
                 feature_tx.subscribe(),

@@ -17,12 +17,10 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use tokio::sync::{broadcast, watch};
 use tracing::info;
 
-use crate::instrument::InstrumentSpec;
 use crate::model::{FeatureSnapshot, PriceLevel, TuiBookSnapshot};
 
 pub async fn run_tui(
     symbols: Vec<String>,
-    instrument_specs: HashMap<String, InstrumentSpec>,
     depth_levels: usize,
     refresh_hz: f64,
     mut feature_rx: broadcast::Receiver<FeatureSnapshot>,
@@ -41,7 +39,6 @@ pub async fn run_tui(
     let run_result = run_tui_loop(
         &mut terminal,
         symbols,
-        instrument_specs,
         depth_levels,
         refresh_hz,
         &mut feature_rx,
@@ -61,7 +58,6 @@ pub async fn run_tui(
 async fn run_tui_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     symbols: Vec<String>,
-    instrument_specs: HashMap<String, InstrumentSpec>,
     depth_levels: usize,
     refresh_hz: f64,
     feature_rx: &mut broadcast::Receiver<FeatureSnapshot>,
@@ -110,7 +106,6 @@ async fn run_tui_loop(
                         frame,
                         &symbols,
                         selected_symbol_idx,
-                        &instrument_specs,
                         depth_levels,
                         &features_by_symbol,
                         &books_by_symbol,
@@ -160,7 +155,6 @@ fn draw_ui(
     frame: &mut Frame,
     symbols: &[String],
     selected_symbol_idx: usize,
-    instrument_specs: &HashMap<String, InstrumentSpec>,
     depth_levels: usize,
     features_by_symbol: &HashMap<String, FeatureSnapshot>,
     books_by_symbol: &HashMap<String, TuiBookSnapshot>,
@@ -187,7 +181,7 @@ fn draw_ui(
         .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
         .split(sections[1]);
 
-    let tick_size = instrument_specs
+    let tick_size = books_by_symbol
         .get(selected_symbol)
         .map(|value| value.tick_size)
         .unwrap_or(1.0);

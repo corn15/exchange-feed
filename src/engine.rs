@@ -1,42 +1,35 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::cli::RuntimeConfig;
 use crate::feature_calc::{FeatureComputer, FeatureConfig};
-use crate::instrument::InstrumentSpec;
 use crate::model::{
-    FeatureSnapshot, MarketEvent, MarketEventKind, PersistedRecord, TuiBookSnapshot,
+    FeatureSnapshot, InstrumentMetadata, MarketEvent, MarketEventKind, PersistedRecord,
+    SourceEvent, TuiBookSnapshot,
 };
 use crate::order_book::L2OrderBook;
 
 pub fn spawn_symbol_engines(
     config: &RuntimeConfig,
-    instrument_specs: HashMap<String, InstrumentSpec>,
     feature_tx: broadcast::Sender<FeatureSnapshot>,
-    storage_tx: Option<mpsc::Sender<PersistedRecord>>,
     tui_tx: Option<broadcast::Sender<TuiBookSnapshot>>,
     tui_depth_levels: usize,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(
-    HashMap<String, mpsc::Sender<MarketEvent>>,
+    HashMap<String, mpsc::Sender<SourceEvent>>,
     Vec<JoinHandle<()>>,
 )> {
     let mut symbol_txs = HashMap::new();
     let mut handles = Vec::new();
 
     for symbol in &config.symbols {
-        let (tx, mut rx) = mpsc::channel::<MarketEvent>(config.per_symbol_channel_capacity);
+        let (tx, mut rx) = mpsc::channel::<SourceEvent>(config.per_symbol_channel_capacity);
         symbol_txs.insert(symbol.clone(), tx);
-
-        let spec = instrument_specs
-            .get(symbol)
-            .with_context(|| format!("missing InstrumentSpec for symbol: {symbol}"))?
-            .clone();
 
         let mut shutdown_rx = shutdown_rx.clone();
         let mut heavy_tick = tokio::time::interval(Duration::from_secs_f64(
@@ -45,22 +38,19 @@ pub fn spawn_symbol_engines(
         let mut publish_tick =
             tokio::time::interval(Duration::from_secs_f64(1.0 / config.publish_hz.max(0.1)));
         let feature_tx = feature_tx.clone();
-        let storage_tx = storage_tx.clone();
         let tui_tx = tui_tx.clone();
         let exchange = config.exchange.clone();
         let symbol = symbol.clone();
-        let feature_cfg = FeatureConfig {
-            micro_vwap_levels: config.micro_vwap_levels,
-            tick_trade_k: config.tick_trade_k,
-            contract_entropy_depth: config.contract_entropy_depth,
-            mid_buffer_len: config.mid_buffer_len,
-            heavy_max_samples: config.heavy_max_samples,
-            tick_size: spec.tick_size,
-        };
+        let micro_vwap_levels = config.micro_vwap_levels;
+        let tick_trade_k = config.tick_trade_k;
+        let contract_entropy_depth = config.contract_entropy_depth;
+        let mid_buffer_len = config.mid_buffer_len;
+        let heavy_max_samples = config.heavy_max_samples;
 
         let handle = tokio::spawn(async move {
             let mut book = L2OrderBook::default();
-            let mut features = FeatureComputer::new(feature_cfg, exchange.clone(), symbol.clone());
+            let mut metadata: Option<InstrumentMetadata> = None;
+            let mut features: Option<FeatureComputer> = None;
             let mut seq: u64 = 0;
 
             loop {
@@ -71,36 +61,108 @@ pub fn spawn_symbol_engines(
                         }
                     }
                     _ = heavy_tick.tick() => {
-                        features.recompute_heavy_features(&book);
+                        if let Some(features) = &mut features {
+                            features.recompute_heavy_features(&book);
+                        }
                     }
                     _ = publish_tick.tick() => {
+                        let Some(features) = &features else {
+                            continue;
+                        };
                         let feature_snapshot = features.snapshot(seq);
                         let ts_recv_ms = feature_snapshot.ts_recv_ms;
                         let _ = feature_tx.send(feature_snapshot);
                         if let Some(tui_tx) = &tui_tx {
                             let (bids, asks) = book.top_levels(tui_depth_levels);
+                            let tick_size = metadata.as_ref().map_or(1.0, |value| value.kind.tick_size());
                             let _ = tui_tx.send(TuiBookSnapshot {
                                 exchange: exchange.clone(),
                                 instrument: symbol.clone(),
                                 seq,
                                 ts_recv_ms,
+                                tick_size,
                                 bids,
                                 asks,
                             });
                         }
                     }
                     maybe_event = rx.recv() => {
-                        let event = match maybe_event {
-                            Some(event) => event,
-                            None => break,
+                        let Some(event) = maybe_event else {
+                            break;
                         };
-                        seq = seq.saturating_add(1);
-                        if let Some(storage) = &storage_tx {
-                            if storage.send(PersistedRecord::MarketEvent(event.clone())).await.is_err() {
-                                warn!(symbol = %symbol, "storage channel closed");
+                        match event {
+                            SourceEvent::MetadataUpsert(value) => {
+                                let tick_size = value.kind.tick_size();
+                                metadata = Some(value);
+                                if features.is_none() {
+                                    features = Some(FeatureComputer::new(
+                                        build_feature_config(
+                                            micro_vwap_levels,
+                                            tick_trade_k,
+                                            contract_entropy_depth,
+                                            mid_buffer_len,
+                                            heavy_max_samples,
+                                            tick_size,
+                                        ),
+                                        exchange.clone(),
+                                        symbol.clone(),
+                                    ));
+                                }
+                            }
+                            SourceEvent::InstrumentReset(value) => {
+                                if let Some(current_metadata) = &metadata {
+                                    if current_metadata.version != value.metadata_version {
+                                        warn!(
+                                            symbol = %symbol,
+                                            expected = current_metadata.version,
+                                            got = value.metadata_version,
+                                            "reset metadata version mismatch"
+                                        );
+                                    }
+                                    let tick_size = current_metadata.kind.tick_size();
+                                    book = L2OrderBook::default();
+                                    features = Some(FeatureComputer::new(
+                                        build_feature_config(
+                                            micro_vwap_levels,
+                                            tick_trade_k,
+                                            contract_entropy_depth,
+                                            mid_buffer_len,
+                                            heavy_max_samples,
+                                            tick_size,
+                                        ),
+                                        exchange.clone(),
+                                        symbol.clone(),
+                                    ));
+                                } else {
+                                    warn!(symbol = %symbol, "dropping reset because metadata is not initialized");
+                                }
+                            }
+                            SourceEvent::Market(value) => {
+                                let Some(current_metadata) = &metadata else {
+                                    warn!(symbol = %symbol, "dropping market event before metadata upsert");
+                                    continue;
+                                };
+                                let tick_size = current_metadata.kind.tick_size();
+                                if features.is_none() {
+                                    features = Some(FeatureComputer::new(
+                                        build_feature_config(
+                                            micro_vwap_levels,
+                                            tick_trade_k,
+                                            contract_entropy_depth,
+                                            mid_buffer_len,
+                                            heavy_max_samples,
+                                            tick_size,
+                                        ),
+                                        exchange.clone(),
+                                        symbol.clone(),
+                                    ));
+                                }
+                                seq = seq.saturating_add(1);
+                                if let Some(features) = &mut features {
+                                    process_market_event(&mut book, features, value);
+                                }
                             }
                         }
-                        process_event(&mut book, &mut features, event);
                     }
                 }
             }
@@ -113,8 +175,9 @@ pub fn spawn_symbol_engines(
 }
 
 pub fn spawn_router(
-    mut input_rx: mpsc::Receiver<MarketEvent>,
-    symbol_txs: HashMap<String, mpsc::Sender<MarketEvent>>,
+    mut input_rx: mpsc::Receiver<SourceEvent>,
+    symbol_txs: HashMap<String, mpsc::Sender<SourceEvent>>,
+    storage_tx: Option<mpsc::Sender<PersistedRecord>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -129,12 +192,19 @@ pub fn spawn_router(
                     let Some(event) = maybe_event else {
                         break;
                     };
-                    if let Some(tx) = symbol_txs.get(&event.instrument) {
+                    if let Some(storage) = &storage_tx {
+                        let record = persisted_record_for_source_event(&event);
+                        if storage.send(record).await.is_err() {
+                            warn!("storage channel closed");
+                        }
+                    }
+                    let instrument = event.instrument().to_string();
+                    if let Some(tx) = symbol_txs.get(&instrument) {
                         if tx.send(event).await.is_err() {
-                            warn!("symbol channel closed");
+                            warn!(instrument = %instrument, "symbol channel closed");
                         }
                     } else {
-                        warn!(instrument = %event.instrument, "dropping event for unknown symbol");
+                        warn!(instrument = %instrument, "dropping event for unknown symbol");
                     }
                 }
             }
@@ -143,7 +213,11 @@ pub fn spawn_router(
     })
 }
 
-fn process_event(book: &mut L2OrderBook, features: &mut FeatureComputer, event: MarketEvent) {
+fn process_market_event(
+    book: &mut L2OrderBook,
+    features: &mut FeatureComputer,
+    event: MarketEvent,
+) {
     match event.kind {
         MarketEventKind::Snapshot { bids, asks } => {
             book.apply_snapshot(&bids, &asks);
@@ -156,5 +230,31 @@ fn process_event(book: &mut L2OrderBook, features: &mut FeatureComputer, event: 
         MarketEventKind::Trade { .. } => {
             features.on_trade(event.ts_recv_ms, event.ts_exch_ms);
         }
+    }
+}
+
+fn persisted_record_for_source_event(event: &SourceEvent) -> PersistedRecord {
+    match event {
+        SourceEvent::MetadataUpsert(value) => PersistedRecord::MetadataUpsert(value.clone()),
+        SourceEvent::Market(value) => PersistedRecord::MarketEvent(value.clone()),
+        SourceEvent::InstrumentReset(value) => PersistedRecord::InstrumentReset(value.clone()),
+    }
+}
+
+fn build_feature_config(
+    micro_vwap_levels: usize,
+    tick_trade_k: usize,
+    contract_entropy_depth: usize,
+    mid_buffer_len: usize,
+    heavy_max_samples: usize,
+    tick_size: f64,
+) -> FeatureConfig {
+    FeatureConfig {
+        micro_vwap_levels,
+        tick_trade_k,
+        contract_entropy_depth,
+        mid_buffer_len,
+        heavy_max_samples,
+        tick_size,
     }
 }

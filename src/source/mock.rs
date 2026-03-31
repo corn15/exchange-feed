@@ -5,9 +5,11 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
 
-use crate::instrument::InstrumentSpec;
-use crate::model::{MarketEvent, MarketEventKind, PriceLevel, TradeSide};
-use crate::source::{MarketDataSource, SourceInit};
+use crate::model::{
+    InstrumentMetadata, InstrumentMetadataKind, MarketEvent, MarketEventKind, PriceLevel,
+    SourceEvent, SpotMetadata, TradeSide,
+};
+use crate::source::MarketDataSource;
 
 pub struct MockSource {
     exchange: String,
@@ -27,22 +29,13 @@ impl MockSource {
 
 #[async_trait]
 impl MarketDataSource for MockSource {
-    async fn init(&mut self) -> Result<SourceInit> {
-        let mut instrument_specs = HashMap::new();
-        for symbol in &self.symbols {
-            instrument_specs.insert(
-                symbol.clone(),
-                InstrumentSpec {
-                    tick_size: self.tick_size,
-                },
-            );
-        }
-        Ok(SourceInit { instrument_specs })
+    async fn init(&mut self) -> Result<()> {
+        Ok(())
     }
 
     async fn run(
         self: Box<Self>,
-        tx: mpsc::Sender<MarketEvent>,
+        tx: mpsc::Sender<SourceEvent>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<()> {
         let mut states = HashMap::new();
@@ -58,19 +51,38 @@ impl MarketDataSource for MockSource {
         }
 
         for symbol in &self.symbols {
+            tx.send(SourceEvent::MetadataUpsert(InstrumentMetadata {
+                source: self.exchange.clone(),
+                instrument: symbol.clone(),
+                version: 1,
+                ts_recv_ms: now_ms(),
+                kind: InstrumentMetadataKind::Spot(SpotMetadata {
+                    venue_symbol: symbol.clone(),
+                    base_asset: symbol.clone(),
+                    quote_asset: "QUOTE".to_string(),
+                    tick_size: self.tick_size,
+                    size_step: None,
+                    min_size: None,
+                    min_notional: None,
+                }),
+            }))
+            .await?;
+        }
+
+        for symbol in &self.symbols {
             let state = states
                 .get(symbol)
                 .expect("symbol state must exist for initial snapshot");
             let (bids, asks) = build_snapshot_levels(state.mid_ticks);
             let ts = now_ms();
-            tx.send(MarketEvent {
+            tx.send(SourceEvent::Market(MarketEvent {
                 exchange: self.exchange.clone(),
                 instrument: symbol.clone(),
                 seq: Some(state.seq),
                 ts_recv_ms: ts,
                 ts_exch_ms: Some(ts),
                 kind: MarketEventKind::Snapshot { bids, asks },
-            })
+            }))
             .await?;
         }
 
@@ -98,14 +110,14 @@ impl MarketDataSource for MockSource {
 
                         let ts = now_ms();
                         let (bids, asks) = build_delta_levels(state.mid_ticks, state.phase);
-                        tx.send(MarketEvent {
+                        tx.send(SourceEvent::Market(MarketEvent {
                             exchange: self.exchange.clone(),
                             instrument: symbol.clone(),
                             seq: Some(state.seq),
                             ts_recv_ms: ts,
                             ts_exch_ms: Some(ts),
                             kind: MarketEventKind::Delta { bids, asks },
-                        })
+                        }))
                         .await?;
 
                         let side = if state.phase % 2 == 0 {
@@ -118,7 +130,7 @@ impl MarketDataSource for MockSource {
                         } else {
                             state.mid_ticks - 1
                         };
-                        tx.send(MarketEvent {
+                        tx.send(SourceEvent::Market(MarketEvent {
                             exchange: self.exchange.clone(),
                             instrument: symbol.clone(),
                             seq: Some(state.seq),
@@ -129,7 +141,7 @@ impl MarketDataSource for MockSource {
                                 size: 0.5 + (state.phase % 5) as f64 * 0.1,
                                 side,
                             },
-                        })
+                        }))
                         .await?;
                     }
                 }

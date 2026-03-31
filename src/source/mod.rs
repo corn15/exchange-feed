@@ -2,27 +2,19 @@ pub mod binance_spot;
 pub mod coinbase_spot;
 pub mod mock;
 
-use std::collections::HashMap;
-
 use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
 
 use crate::cli::{RuntimeConfig, SourceKind};
-use crate::instrument::InstrumentSpec;
-use crate::model::MarketEvent;
-
-#[derive(Debug, Clone)]
-pub struct SourceInit {
-    pub instrument_specs: HashMap<String, InstrumentSpec>,
-}
+use crate::model::SourceEvent;
 
 #[async_trait]
 pub trait MarketDataSource: Send {
-    async fn init(&mut self) -> Result<SourceInit>;
+    async fn init(&mut self) -> Result<()>;
     async fn run(
         self: Box<Self>,
-        tx: mpsc::Sender<MarketEvent>,
+        tx: mpsc::Sender<SourceEvent>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Result<()>;
 }

@@ -11,9 +11,11 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
-use crate::instrument::InstrumentSpec;
-use crate::model::{MarketEvent, MarketEventKind, PriceLevel, TradeSide};
-use crate::source::{MarketDataSource, SourceInit};
+use crate::model::{
+    InstrumentMetadata, InstrumentMetadataKind, MarketEvent, MarketEventKind, PriceLevel,
+    SourceEvent, SpotMetadata, TradeSide,
+};
+use crate::source::MarketDataSource;
 
 const WS_BUFFER_CAPACITY: usize = 4_096;
 
@@ -26,6 +28,8 @@ pub struct BinanceSpotSource {
     client: Client,
     tick_converters: HashMap<String, TickConverter>,
     depth_states: HashMap<String, DepthSyncState>,
+    metadata_by_symbol: HashMap<String, InstrumentMetadata>,
+    metadata_emitted: bool,
 }
 
 impl BinanceSpotSource {
@@ -45,7 +49,22 @@ impl BinanceSpotSource {
             client: Client::new(),
             tick_converters: HashMap::new(),
             depth_states: HashMap::new(),
+            metadata_by_symbol: HashMap::new(),
+            metadata_emitted: false,
         }
+    }
+
+    async fn emit_initial_metadata(&mut self, tx: &mpsc::Sender<SourceEvent>) -> Result<()> {
+        if self.metadata_emitted {
+            return Ok(());
+        }
+        for metadata in self.metadata_by_symbol.values() {
+            tx.send(SourceEvent::MetadataUpsert(metadata.clone()))
+                .await
+                .context("send binance metadata upsert failed")?;
+        }
+        self.metadata_emitted = true;
+        Ok(())
     }
 
     async fn fetch_exchange_info(&self) -> Result<ExchangeInfoResponse> {
@@ -115,7 +134,7 @@ impl BinanceSpotSource {
 
     async fn run_single_session(
         &mut self,
-        tx: mpsc::Sender<MarketEvent>,
+        tx: mpsc::Sender<SourceEvent>,
         shutdown_rx: &mut watch::Receiver<bool>,
     ) -> Result<()> {
         let ws_url = self.build_ws_url()?;
@@ -197,7 +216,7 @@ impl BinanceSpotSource {
     async fn process_ws_message(
         &mut self,
         raw: String,
-        tx: &mpsc::Sender<MarketEvent>,
+        tx: &mpsc::Sender<SourceEvent>,
     ) -> Result<()> {
         let combined: CombinedStreamMessage = match serde_json::from_str(&raw) {
             Ok(value) => value,
@@ -237,7 +256,7 @@ impl BinanceSpotSource {
     async fn handle_depth_event(
         &mut self,
         event: DepthStreamEvent,
-        tx: &mpsc::Sender<MarketEvent>,
+        tx: &mpsc::Sender<SourceEvent>,
     ) -> Result<()> {
         let symbol = event.symbol.to_ascii_uppercase();
         let current_last = self
@@ -283,14 +302,14 @@ impl BinanceSpotSource {
             )
             .with_context(|| format!("parse ask levels failed for symbol={symbol}"))?;
 
-        tx.send(MarketEvent {
+        tx.send(SourceEvent::Market(MarketEvent {
             exchange: self.exchange.clone(),
             instrument: symbol.clone(),
             seq: Some(event.final_update_id),
             ts_recv_ms: now_ms(),
             ts_exch_ms: Some(event.event_time_ms),
             kind: MarketEventKind::Delta { bids, asks },
-        })
+        }))
         .await
         .context("send depth delta event failed")?;
 
@@ -303,7 +322,7 @@ impl BinanceSpotSource {
     async fn handle_agg_trade_event(
         &mut self,
         event: AggTradeEvent,
-        tx: &mpsc::Sender<MarketEvent>,
+        tx: &mpsc::Sender<SourceEvent>,
     ) -> Result<()> {
         let symbol = event.symbol.to_ascii_uppercase();
         let converter = self
@@ -324,7 +343,7 @@ impl BinanceSpotSource {
             TradeSide::Buy
         };
 
-        tx.send(MarketEvent {
+        tx.send(SourceEvent::Market(MarketEvent {
             exchange: self.exchange.clone(),
             instrument: symbol,
             seq: Some(event.aggregate_trade_id),
@@ -335,13 +354,13 @@ impl BinanceSpotSource {
                 size,
                 side,
             },
-        })
+        }))
         .await
         .context("send aggTrade event failed")?;
         Ok(())
     }
 
-    async fn resync_symbol(&mut self, symbol: &str, tx: &mpsc::Sender<MarketEvent>) -> Result<()> {
+    async fn resync_symbol(&mut self, symbol: &str, tx: &mpsc::Sender<SourceEvent>) -> Result<()> {
         let snapshot = self.fetch_depth_snapshot(symbol).await?;
         let converter = self
             .tick_converters
@@ -364,14 +383,14 @@ impl BinanceSpotSource {
             )
             .with_context(|| format!("parse snapshot asks failed for symbol={symbol}"))?;
 
-        tx.send(MarketEvent {
+        tx.send(SourceEvent::Market(MarketEvent {
             exchange: self.exchange.clone(),
             instrument: symbol.to_string(),
             seq: Some(snapshot.last_update_id),
             ts_recv_ms: now_ms(),
             ts_exch_ms: None,
             kind: MarketEventKind::Snapshot { bids, asks },
-        })
+        }))
         .await
         .with_context(|| format!("send snapshot event failed for symbol={symbol}"))?;
 
@@ -393,10 +412,10 @@ impl BinanceSpotSource {
 
 #[async_trait]
 impl MarketDataSource for BinanceSpotSource {
-    async fn init(&mut self) -> Result<SourceInit> {
+    async fn init(&mut self) -> Result<()> {
         let exchange_info = self.fetch_exchange_info().await?;
-        let mut specs = HashMap::new();
         let mut converters = HashMap::new();
+        let mut metadata_by_symbol = HashMap::new();
 
         for requested in &self.symbols {
             let symbol_info = exchange_info
@@ -414,16 +433,47 @@ impl MarketDataSource for BinanceSpotSource {
                 .with_context(|| format!("missing PRICE_FILTER for symbol={requested}"))?;
             let converter = TickConverter::from_tick_size_str(tick_size_raw)
                 .with_context(|| format!("invalid tick size for symbol={requested}"))?;
-            specs.insert(
+
+            let (size_step, min_size) = symbol_info
+                .filters
+                .iter()
+                .find_map(|filter| match filter {
+                    ExchangeFilter::LotSize { step_size, min_qty } => {
+                        Some((parse_optional_f64(step_size), parse_optional_f64(min_qty)))
+                    }
+                    _ => None,
+                })
+                .unwrap_or((None, None));
+            let min_notional = symbol_info.filters.iter().find_map(|filter| match filter {
+                ExchangeFilter::MinNotional { min_notional } => parse_optional_f64(min_notional),
+                ExchangeFilter::Notional { min_notional } => parse_optional_f64(min_notional),
+                _ => None,
+            });
+
+            metadata_by_symbol.insert(
                 requested.clone(),
-                InstrumentSpec {
-                    tick_size: converter.tick_size,
+                InstrumentMetadata {
+                    source: self.exchange.clone(),
+                    instrument: requested.clone(),
+                    version: 1,
+                    ts_recv_ms: now_ms(),
+                    kind: InstrumentMetadataKind::Spot(SpotMetadata {
+                        venue_symbol: symbol_info.symbol.clone(),
+                        base_asset: symbol_info.base_asset.clone(),
+                        quote_asset: symbol_info.quote_asset.clone(),
+                        tick_size: converter.tick_size,
+                        size_step,
+                        min_size,
+                        min_notional,
+                    }),
                 },
             );
             converters.insert(requested.clone(), converter);
         }
 
         self.tick_converters = converters;
+        self.metadata_by_symbol = metadata_by_symbol;
+        self.metadata_emitted = false;
         self.depth_states = self
             .symbols
             .iter()
@@ -431,20 +481,19 @@ impl MarketDataSource for BinanceSpotSource {
             .collect();
 
         info!(
-            symbol_count = specs.len(),
+            symbol_count = self.symbols.len(),
             snapshot_limit = self.snapshot_limit,
             "binance source initialized"
         );
-        Ok(SourceInit {
-            instrument_specs: specs,
-        })
+        Ok(())
     }
 
     async fn run(
         mut self: Box<Self>,
-        tx: mpsc::Sender<MarketEvent>,
+        tx: mpsc::Sender<SourceEvent>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<()> {
+        self.emit_initial_metadata(&tx).await?;
         let mut reconnect_backoff = Duration::from_secs(1);
         loop {
             if *shutdown_rx.borrow() {
@@ -648,6 +697,10 @@ struct ExchangeInfoResponse {
 #[derive(Debug, Deserialize)]
 struct ExchangeInfoSymbol {
     symbol: String,
+    #[serde(rename = "baseAsset")]
+    base_asset: String,
+    #[serde(rename = "quoteAsset")]
+    quote_asset: String,
     filters: Vec<ExchangeFilter>,
 }
 
@@ -659,8 +712,29 @@ enum ExchangeFilter {
         #[serde(rename = "tickSize")]
         tick_size: String,
     },
+    #[serde(rename = "LOT_SIZE")]
+    LotSize {
+        #[serde(rename = "stepSize")]
+        step_size: String,
+        #[serde(rename = "minQty")]
+        min_qty: String,
+    },
+    #[serde(rename = "MIN_NOTIONAL")]
+    MinNotional {
+        #[serde(rename = "minNotional")]
+        min_notional: String,
+    },
+    #[serde(rename = "NOTIONAL")]
+    Notional {
+        #[serde(rename = "minNotional")]
+        min_notional: String,
+    },
     #[serde(other)]
     Other,
+}
+
+fn parse_optional_f64(raw: &str) -> Option<f64> {
+    raw.parse::<f64>().ok().filter(|value| value.is_finite())
 }
 
 #[derive(Debug, Deserialize)]

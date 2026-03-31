@@ -13,9 +13,11 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
-use crate::instrument::InstrumentSpec;
-use crate::model::{MarketEvent, MarketEventKind, PriceLevel, TradeSide};
-use crate::source::{MarketDataSource, SourceInit};
+use crate::model::{
+    InstrumentMetadata, InstrumentMetadataKind, MarketEvent, MarketEventKind, PriceLevel,
+    SourceEvent, SpotMetadata, TradeSide,
+};
+use crate::source::MarketDataSource;
 
 const WS_BUFFER_CAPACITY: usize = 4_096;
 const COINBASE_QUOTE_CURRENCIES: [&str; 8] =
@@ -31,6 +33,8 @@ pub struct CoinbaseSpotSource {
     product_to_symbol: HashMap<String, String>,
     tick_converters: HashMap<String, TickConverter>,
     snapshot_ready: HashMap<String, bool>,
+    metadata_by_symbol: HashMap<String, InstrumentMetadata>,
+    metadata_emitted: bool,
 }
 
 impl CoinbaseSpotSource {
@@ -50,7 +54,22 @@ impl CoinbaseSpotSource {
             product_to_symbol: HashMap::new(),
             tick_converters: HashMap::new(),
             snapshot_ready: HashMap::new(),
+            metadata_by_symbol: HashMap::new(),
+            metadata_emitted: false,
         }
+    }
+
+    async fn emit_initial_metadata(&mut self, tx: &mpsc::Sender<SourceEvent>) -> Result<()> {
+        if self.metadata_emitted {
+            return Ok(());
+        }
+        for metadata in self.metadata_by_symbol.values() {
+            tx.send(SourceEvent::MetadataUpsert(metadata.clone()))
+                .await
+                .context("send coinbase metadata upsert failed")?;
+        }
+        self.metadata_emitted = true;
+        Ok(())
     }
 
     async fn fetch_public_product(&self, product_id: &str) -> Result<PublicProductResponse> {
@@ -113,7 +132,7 @@ impl CoinbaseSpotSource {
 
     async fn run_single_session(
         &mut self,
-        tx: mpsc::Sender<MarketEvent>,
+        tx: mpsc::Sender<SourceEvent>,
         shutdown_rx: &mut watch::Receiver<bool>,
     ) -> Result<()> {
         for ready in self.snapshot_ready.values_mut() {
@@ -205,7 +224,7 @@ impl CoinbaseSpotSource {
     async fn process_ws_message(
         &mut self,
         raw: String,
-        tx: &mpsc::Sender<MarketEvent>,
+        tx: &mpsc::Sender<SourceEvent>,
     ) -> Result<()> {
         let payload: serde_json::Value = match serde_json::from_str(&raw) {
             Ok(value) => value,
@@ -258,7 +277,7 @@ impl CoinbaseSpotSource {
     async fn handle_level2_message(
         &mut self,
         message: Level2ChannelMessage,
-        tx: &mpsc::Sender<MarketEvent>,
+        tx: &mpsc::Sender<SourceEvent>,
     ) -> Result<()> {
         let msg_ts_exch_ms = message.timestamp.as_deref().and_then(parse_rfc3339_ms);
 
@@ -345,14 +364,14 @@ impl CoinbaseSpotSource {
                 }
             };
 
-            tx.send(MarketEvent {
+            tx.send(SourceEvent::Market(MarketEvent {
                 exchange: self.exchange.clone(),
                 instrument: internal_symbol,
                 seq: message.sequence_num,
                 ts_recv_ms: now_ms(),
                 ts_exch_ms,
                 kind,
-            })
+            }))
             .await
             .context("send coinbase level2 market event failed")?;
         }
@@ -362,7 +381,7 @@ impl CoinbaseSpotSource {
     async fn handle_market_trades_message(
         &self,
         message: MarketTradesChannelMessage,
-        tx: &mpsc::Sender<MarketEvent>,
+        tx: &mpsc::Sender<SourceEvent>,
     ) -> Result<()> {
         let msg_ts_exch_ms = message.timestamp.as_deref().and_then(parse_rfc3339_ms);
 
@@ -409,7 +428,7 @@ impl CoinbaseSpotSource {
                 let ts_exch_ms = parse_rfc3339_ms(&trade.time).or(msg_ts_exch_ms);
                 let seq = trade.trade_id.parse::<u64>().ok().or(message.sequence_num);
 
-                tx.send(MarketEvent {
+                tx.send(SourceEvent::Market(MarketEvent {
                     exchange: self.exchange.clone(),
                     instrument: internal_symbol,
                     seq,
@@ -420,7 +439,7 @@ impl CoinbaseSpotSource {
                         size,
                         side,
                     },
-                })
+                }))
                 .await
                 .context("send coinbase trade market event failed")?;
             }
@@ -432,11 +451,11 @@ impl CoinbaseSpotSource {
 
 #[async_trait]
 impl MarketDataSource for CoinbaseSpotSource {
-    async fn init(&mut self) -> Result<SourceInit> {
-        let mut specs = HashMap::new();
+    async fn init(&mut self) -> Result<()> {
         let mut mappings = Vec::new();
         let mut product_to_symbol = HashMap::new();
         let mut converters = HashMap::new();
+        let mut metadata_by_symbol = HashMap::new();
 
         for internal_symbol in &self.symbols {
             let product_id = internal_symbol_to_product_id(internal_symbol)?;
@@ -458,10 +477,38 @@ impl MarketDataSource for CoinbaseSpotSource {
             let converter = TickConverter::from_tick_size_str(tick_size_raw)
                 .with_context(|| format!("invalid tick size for product={product_id}"))?;
 
-            specs.insert(
+            let (base_asset, quote_asset) = product
+                .base_currency_id
+                .as_deref()
+                .zip(product.quote_currency_id.as_deref())
+                .map(|(base, quote)| (base.to_string(), quote.to_string()))
+                .unwrap_or_else(|| parse_assets_from_product_id(&product_id));
+
+            metadata_by_symbol.insert(
                 internal_symbol.clone(),
-                InstrumentSpec {
-                    tick_size: converter.tick_size,
+                InstrumentMetadata {
+                    source: self.exchange.clone(),
+                    instrument: internal_symbol.clone(),
+                    version: 1,
+                    ts_recv_ms: now_ms(),
+                    kind: InstrumentMetadataKind::Spot(SpotMetadata {
+                        venue_symbol: product_id.clone(),
+                        base_asset,
+                        quote_asset,
+                        tick_size: converter.tick_size,
+                        size_step: product
+                            .base_increment
+                            .as_deref()
+                            .and_then(parse_optional_f64),
+                        min_size: product
+                            .base_min_size
+                            .as_deref()
+                            .and_then(parse_optional_f64),
+                        min_notional: product
+                            .min_market_funds
+                            .as_deref()
+                            .and_then(parse_optional_f64),
+                    }),
                 },
             );
             mappings.push(SymbolMapping {
@@ -474,23 +521,27 @@ impl MarketDataSource for CoinbaseSpotSource {
         self.symbol_mappings = mappings;
         self.product_to_symbol = product_to_symbol;
         self.tick_converters = converters;
+        self.metadata_by_symbol = metadata_by_symbol;
+        self.metadata_emitted = false;
         self.snapshot_ready = self
             .symbols
             .iter()
             .map(|symbol| (symbol.clone(), false))
             .collect();
 
-        info!(symbol_count = specs.len(), "coinbase source initialized");
-        Ok(SourceInit {
-            instrument_specs: specs,
-        })
+        info!(
+            symbol_count = self.symbols.len(),
+            "coinbase source initialized"
+        );
+        Ok(())
     }
 
     async fn run(
         mut self: Box<Self>,
-        tx: mpsc::Sender<MarketEvent>,
+        tx: mpsc::Sender<SourceEvent>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<()> {
+        self.emit_initial_metadata(&tx).await?;
         let mut reconnect_backoff = Duration::from_secs(1);
         loop {
             if *shutdown_rx.borrow() {
@@ -701,6 +752,19 @@ fn internal_symbol_to_product_id(raw_symbol: &str) -> Result<String> {
     bail!("unsupported coinbase symbol format: {raw_symbol}; expected e.g. BTCUSD")
 }
 
+fn parse_assets_from_product_id(product_id: &str) -> (String, String) {
+    match product_id.split_once('-') {
+        Some((base, quote)) if !base.is_empty() && !quote.is_empty() => {
+            (base.to_string(), quote.to_string())
+        }
+        _ => (product_id.to_string(), "QUOTE".to_string()),
+    }
+}
+
+fn parse_optional_f64(raw: &str) -> Option<f64> {
+    raw.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
 fn gcd_i128(mut left: i128, mut right: i128) -> i128 {
     if left == 0 {
         return right.max(1);
@@ -738,6 +802,16 @@ struct PublicProductResponse {
     price_increment: Option<String>,
     #[serde(default)]
     quote_increment: Option<String>,
+    #[serde(default)]
+    base_increment: Option<String>,
+    #[serde(default)]
+    base_min_size: Option<String>,
+    #[serde(default)]
+    min_market_funds: Option<String>,
+    #[serde(default)]
+    base_currency_id: Option<String>,
+    #[serde(default)]
+    quote_currency_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
