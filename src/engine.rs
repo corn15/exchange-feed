@@ -14,6 +14,22 @@ use crate::model::{
 };
 use crate::order_book::L2OrderBook;
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum SymbolLifecycle {
+    AwaitingMetadata,
+    AwaitingSnapshot,
+    Live,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FeatureRuntimeTuning {
+    micro_vwap_levels: usize,
+    tick_trade_k: usize,
+    contract_entropy_depth: usize,
+    mid_buffer_len: usize,
+    heavy_max_samples: usize,
+}
+
 pub fn spawn_symbol_engines(
     config: &RuntimeConfig,
     feature_tx: broadcast::Sender<FeatureSnapshot>,
@@ -26,6 +42,13 @@ pub fn spawn_symbol_engines(
 )> {
     let mut symbol_txs = HashMap::new();
     let mut handles = Vec::new();
+    let feature_tuning = FeatureRuntimeTuning {
+        micro_vwap_levels: config.feature.micro_vwap_levels,
+        tick_trade_k: config.feature.tick_trade_k,
+        contract_entropy_depth: config.feature.contract_entropy_depth,
+        mid_buffer_len: config.feature.mid_buffer_len,
+        heavy_max_samples: config.feature.heavy_max_samples,
+    };
 
     for symbol in config.symbols() {
         let (tx, mut rx) = mpsc::channel::<SourceEvent>(config.runtime.per_symbol_channel_capacity);
@@ -42,17 +65,14 @@ pub fn spawn_symbol_engines(
         let tui_tx = tui_tx.clone();
         let exchange = config.exchange().to_string();
         let symbol = symbol.clone();
-        let micro_vwap_levels = config.feature.micro_vwap_levels;
-        let tick_trade_k = config.feature.tick_trade_k;
-        let contract_entropy_depth = config.feature.contract_entropy_depth;
-        let mid_buffer_len = config.feature.mid_buffer_len;
-        let heavy_max_samples = config.feature.heavy_max_samples;
+        let feature_tuning = feature_tuning;
 
         let handle = tokio::spawn(async move {
             let mut book = L2OrderBook::default();
             let mut metadata: Option<InstrumentMetadata> = None;
             let mut features: Option<FeatureComputer> = None;
             let mut seq: u64 = 0;
+            let mut lifecycle = SymbolLifecycle::AwaitingMetadata;
 
             loop {
                 tokio::select! {
@@ -62,11 +82,16 @@ pub fn spawn_symbol_engines(
                         }
                     }
                     _ = heavy_tick.tick() => {
-                        if let Some(features) = &mut features {
-                            features.recompute_heavy_features(&book);
+                        if lifecycle == SymbolLifecycle::Live {
+                            if let Some(features) = &mut features {
+                                features.recompute_heavy_features(&book);
+                            }
                         }
                     }
                     _ = publish_tick.tick() => {
+                        if lifecycle != SymbolLifecycle::Live {
+                            continue;
+                        }
                         let Some(features) = &features else {
                             continue;
                         };
@@ -93,21 +118,32 @@ pub fn spawn_symbol_engines(
                         };
                         match event {
                             SourceEvent::MetadataUpsert(value) => {
+                                if let Some(current_metadata) = &metadata {
+                                    if value.version < current_metadata.version {
+                                        warn!(
+                                            symbol = %symbol,
+                                            previous = current_metadata.version,
+                                            received = value.version,
+                                            "metadata version moved backwards"
+                                        );
+                                    }
+                                }
+
+                                let is_initial_metadata = metadata.is_none();
                                 let tick_size = value.kind.tick_size();
                                 metadata = Some(value);
+
                                 if features.is_none() {
-                                    features = Some(FeatureComputer::new(
-                                        build_feature_config(
-                                            micro_vwap_levels,
-                                            tick_trade_k,
-                                            contract_entropy_depth,
-                                            mid_buffer_len,
-                                            heavy_max_samples,
-                                            tick_size,
-                                        ),
-                                        exchange.clone(),
-                                        symbol.clone(),
+                                    features = Some(new_feature_computer(
+                                        feature_tuning,
+                                        tick_size,
+                                        &exchange,
+                                        &symbol,
                                     ));
+                                }
+
+                                if is_initial_metadata {
+                                    lifecycle = SymbolLifecycle::AwaitingSnapshot;
                                 }
                             }
                             SourceEvent::InstrumentReset(value) => {
@@ -120,20 +156,28 @@ pub fn spawn_symbol_engines(
                                             "reset metadata version mismatch"
                                         );
                                     }
+
                                     let tick_size = current_metadata.kind.tick_size();
                                     book = L2OrderBook::default();
-                                    features = Some(FeatureComputer::new(
-                                        build_feature_config(
-                                            micro_vwap_levels,
-                                            tick_trade_k,
-                                            contract_entropy_depth,
-                                            mid_buffer_len,
-                                            heavy_max_samples,
-                                            tick_size,
-                                        ),
-                                        exchange.clone(),
-                                        symbol.clone(),
+                                    features = Some(new_feature_computer(
+                                        feature_tuning,
+                                        tick_size,
+                                        &exchange,
+                                        &symbol,
                                     ));
+                                    lifecycle = SymbolLifecycle::AwaitingSnapshot;
+
+                                    if let Some(tui_tx) = &tui_tx {
+                                        let _ = tui_tx.send(TuiBookSnapshot {
+                                            exchange: exchange.clone(),
+                                            instrument: symbol.clone(),
+                                            seq,
+                                            ts_recv_ms: value.ts_recv_ms,
+                                            tick_size,
+                                            bids: Vec::new(),
+                                            asks: Vec::new(),
+                                        });
+                                    }
                                 } else {
                                     warn!(symbol = %symbol, "dropping reset because metadata is not initialized");
                                 }
@@ -145,22 +189,32 @@ pub fn spawn_symbol_engines(
                                 };
                                 let tick_size = current_metadata.kind.tick_size();
                                 if features.is_none() {
-                                    features = Some(FeatureComputer::new(
-                                        build_feature_config(
-                                            micro_vwap_levels,
-                                            tick_trade_k,
-                                            contract_entropy_depth,
-                                            mid_buffer_len,
-                                            heavy_max_samples,
-                                            tick_size,
-                                        ),
-                                        exchange.clone(),
-                                        symbol.clone(),
+                                    features = Some(new_feature_computer(
+                                        feature_tuning,
+                                        tick_size,
+                                        &exchange,
+                                        &symbol,
                                     ));
                                 }
+                                if lifecycle == SymbolLifecycle::AwaitingMetadata {
+                                    lifecycle = SymbolLifecycle::AwaitingSnapshot;
+                                }
+
+                                let is_snapshot = value.kind.is_snapshot();
+                                if lifecycle == SymbolLifecycle::AwaitingSnapshot && !is_snapshot {
+                                    warn!(
+                                        symbol = %symbol,
+                                        "dropping non-snapshot market event while awaiting bootstrap snapshot"
+                                    );
+                                    continue;
+                                }
+
                                 seq = seq.saturating_add(1);
                                 if let Some(features) = &mut features {
                                     process_market_event(&mut book, features, value);
+                                }
+                                if lifecycle == SymbolLifecycle::AwaitingSnapshot && is_snapshot {
+                                    lifecycle = SymbolLifecycle::Live;
                                 }
                             }
                         }
@@ -242,20 +296,388 @@ fn persisted_record_for_source_event(event: &SourceEvent) -> PersistedRecord {
     }
 }
 
-fn build_feature_config(
-    micro_vwap_levels: usize,
-    tick_trade_k: usize,
-    contract_entropy_depth: usize,
-    mid_buffer_len: usize,
-    heavy_max_samples: usize,
+fn new_feature_computer(
+    tuning: FeatureRuntimeTuning,
     tick_size: f64,
-) -> FeatureConfig {
+    exchange: &str,
+    symbol: &str,
+) -> FeatureComputer {
+    FeatureComputer::new(
+        build_feature_config(tuning, tick_size),
+        exchange.to_string(),
+        symbol.to_string(),
+    )
+}
+
+fn build_feature_config(tuning: FeatureRuntimeTuning, tick_size: f64) -> FeatureConfig {
     FeatureConfig {
-        micro_vwap_levels,
-        tick_trade_k,
-        contract_entropy_depth,
-        mid_buffer_len,
-        heavy_max_samples,
+        micro_vwap_levels: tuning.micro_vwap_levels,
+        tick_trade_k: tuning.tick_trade_k,
+        contract_entropy_depth: tuning.contract_entropy_depth,
+        mid_buffer_len: tuning.mid_buffer_len,
+        heavy_max_samples: tuning.heavy_max_samples,
         tick_size,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use tokio::sync::{broadcast, mpsc, watch};
+    use tokio::task::JoinHandle;
+    use tokio::time::{Duration, timeout};
+
+    use crate::config::{
+        ActiveSourceConfig, FeatureRuntimeConfig, RemoteRuntimeConfig, RuntimeBuffersConfig,
+        RuntimeConfig, StorageRuntimeConfig, TuiRuntimeConfig,
+    };
+    use crate::model::{
+        FeatureSnapshot, InstrumentMetadata, InstrumentMetadataKind, InstrumentReset, MarketEvent,
+        MarketEventKind, PriceLevel, SourceEvent, SpotMetadata, TradeSide, TuiBookSnapshot,
+    };
+
+    use super::spawn_symbol_engines;
+
+    #[tokio::test]
+    async fn waits_for_snapshot_before_first_publish() {
+        let (tx, mut feature_rx, _tui_rx, shutdown_tx, handles) =
+            setup_single_symbol_engine("BTCUSDT").await;
+
+        tx.send(SourceEvent::MetadataUpsert(spot_metadata(
+            "BTCUSDT", 1, 0.01, 1_000,
+        )))
+        .await
+        .expect("send metadata");
+
+        tx.send(delta_event("BTCUSDT", 1_010))
+            .await
+            .expect("send delta before bootstrap");
+
+        assert!(
+            timeout(Duration::from_millis(250), feature_rx.recv())
+                .await
+                .is_err(),
+            "feature stream should stay idle until a snapshot arrives"
+        );
+
+        tx.send(snapshot_event("BTCUSDT", 1_020, 100, 101))
+            .await
+            .expect("send bootstrap snapshot");
+
+        let snapshot = wait_for_feature_seq(&mut feature_rx, 1).await;
+        assert_eq!(snapshot.seq, 1);
+
+        shutdown_engine(shutdown_tx, handles).await;
+    }
+
+    #[tokio::test]
+    async fn reset_clears_book_and_requires_fresh_snapshot() {
+        let (tx, mut feature_rx, mut tui_rx, shutdown_tx, handles) =
+            setup_single_symbol_engine("BTCUSDT").await;
+
+        tx.send(SourceEvent::MetadataUpsert(spot_metadata(
+            "BTCUSDT", 1, 0.01, 2_000,
+        )))
+        .await
+        .expect("send metadata");
+        tx.send(snapshot_event("BTCUSDT", 2_010, 100, 101))
+            .await
+            .expect("send initial snapshot");
+
+        let first = wait_for_feature_seq(&mut feature_rx, 1).await;
+        assert_eq!(first.seq, 1);
+        drain_feature_rx(&mut feature_rx);
+        drain_tui_rx(&mut tui_rx);
+
+        tx.send(SourceEvent::InstrumentReset(InstrumentReset {
+            source: "mock".to_string(),
+            instrument: "BTCUSDT".to_string(),
+            metadata_version: 1,
+            reason: "test_reset".to_string(),
+            ts_recv_ms: 2_020,
+        }))
+        .await
+        .expect("send reset");
+
+        let reset_snapshot = wait_for_tui_reset_snapshot(&mut tui_rx, 2_020).await;
+        assert!(reset_snapshot.bids.is_empty());
+        assert!(reset_snapshot.asks.is_empty());
+
+        tx.send(delta_event("BTCUSDT", 2_030))
+            .await
+            .expect("send delta while awaiting snapshot");
+        tx.send(trade_event("BTCUSDT", 2_031))
+            .await
+            .expect("send trade while awaiting snapshot");
+
+        assert!(
+            timeout(Duration::from_millis(250), feature_rx.recv())
+                .await
+                .is_err(),
+            "feature stream should stay idle after reset until snapshot bootstrap"
+        );
+
+        tx.send(snapshot_event("BTCUSDT", 2_040, 99, 102))
+            .await
+            .expect("send fresh bootstrap snapshot");
+
+        let second = wait_for_feature_seq(&mut feature_rx, 2).await;
+        assert_eq!(second.seq, 2);
+
+        shutdown_engine(shutdown_tx, handles).await;
+    }
+
+    #[tokio::test]
+    async fn metadata_tick_size_update_changes_tui_scaling_without_reset() {
+        let (tx, mut feature_rx, mut tui_rx, shutdown_tx, handles) =
+            setup_single_symbol_engine("BTCUSDT").await;
+
+        tx.send(SourceEvent::MetadataUpsert(spot_metadata(
+            "BTCUSDT", 1, 0.01, 3_000,
+        )))
+        .await
+        .expect("send metadata");
+        tx.send(snapshot_event("BTCUSDT", 3_010, 100, 101))
+            .await
+            .expect("send bootstrap snapshot");
+
+        let _ = wait_for_feature_seq(&mut feature_rx, 1).await;
+        let first_tui = wait_for_tui_tick_size(&mut tui_rx, 0.01).await;
+        assert!((first_tui.tick_size - 0.01).abs() < 1e-12);
+
+        drain_tui_rx(&mut tui_rx);
+        tx.send(SourceEvent::MetadataUpsert(spot_metadata(
+            "BTCUSDT", 2, 0.1, 3_020,
+        )))
+        .await
+        .expect("send metadata tick update");
+
+        let second_tui = wait_for_tui_tick_size(&mut tui_rx, 0.1).await;
+        assert!((second_tui.tick_size - 0.1).abs() < 1e-12);
+
+        shutdown_engine(shutdown_tx, handles).await;
+    }
+
+    async fn setup_single_symbol_engine(
+        symbol: &str,
+    ) -> (
+        mpsc::Sender<SourceEvent>,
+        broadcast::Receiver<FeatureSnapshot>,
+        broadcast::Receiver<TuiBookSnapshot>,
+        watch::Sender<bool>,
+        Vec<JoinHandle<()>>,
+    ) {
+        let config = test_runtime_config(symbol);
+        let (feature_tx, feature_rx) = broadcast::channel(128);
+        let (tui_tx, tui_rx) = broadcast::channel(128);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (symbol_txs, handles) = spawn_symbol_engines(
+            &config,
+            feature_tx,
+            Some(tui_tx),
+            config.tui.depth_levels,
+            shutdown_rx,
+        )
+        .expect("spawn symbol engines");
+        let tx = symbol_txs
+            .get(symbol)
+            .expect("missing symbol sender")
+            .clone();
+        (tx, feature_rx, tui_rx, shutdown_tx, handles)
+    }
+
+    fn test_runtime_config(symbol: &str) -> RuntimeConfig {
+        RuntimeConfig {
+            source: ActiveSourceConfig::Mock {
+                symbols: vec![symbol.to_string()],
+            },
+            feature: FeatureRuntimeConfig {
+                micro_vwap_levels: 3,
+                tick_trade_k: 8,
+                contract_entropy_depth: 3,
+                heavy_feature_hz: 20.0,
+                publish_hz: 40.0,
+                mid_buffer_len: 128,
+                heavy_max_samples: 256,
+            },
+            runtime: RuntimeBuffersConfig {
+                event_channel_capacity: 64,
+                per_symbol_channel_capacity: 64,
+                feature_broadcast_capacity: 64,
+            },
+            remote: RemoteRuntimeConfig {
+                enabled: false,
+                grpc_bind: "127.0.0.1:50051"
+                    .parse::<SocketAddr>()
+                    .expect("grpc socket"),
+            },
+            tui: TuiRuntimeConfig {
+                enabled: true,
+                depth_levels: 5,
+                broadcast_capacity: 64,
+            },
+            storage: StorageRuntimeConfig {
+                path: None,
+                channel_capacity: 64,
+            },
+        }
+    }
+
+    fn spot_metadata(
+        symbol: &str,
+        version: u64,
+        tick_size: f64,
+        ts_recv_ms: i64,
+    ) -> InstrumentMetadata {
+        InstrumentMetadata {
+            source: "mock".to_string(),
+            instrument: symbol.to_string(),
+            version,
+            ts_recv_ms,
+            kind: InstrumentMetadataKind::Spot(SpotMetadata {
+                venue_symbol: symbol.to_string(),
+                base_asset: "BTC".to_string(),
+                quote_asset: "USDT".to_string(),
+                tick_size,
+                size_step: Some(0.001),
+                min_size: Some(0.001),
+                min_notional: Some(5.0),
+            }),
+        }
+    }
+
+    fn snapshot_event(
+        symbol: &str,
+        ts_recv_ms: i64,
+        bid_ticks: i64,
+        ask_ticks: i64,
+    ) -> SourceEvent {
+        SourceEvent::Market(MarketEvent {
+            exchange: "mock".to_string(),
+            instrument: symbol.to_string(),
+            seq: None,
+            ts_recv_ms,
+            ts_exch_ms: None,
+            kind: MarketEventKind::Snapshot {
+                bids: vec![PriceLevel {
+                    price_ticks: bid_ticks,
+                    size: 1.0,
+                }],
+                asks: vec![PriceLevel {
+                    price_ticks: ask_ticks,
+                    size: 1.2,
+                }],
+            },
+        })
+    }
+
+    fn delta_event(symbol: &str, ts_recv_ms: i64) -> SourceEvent {
+        SourceEvent::Market(MarketEvent {
+            exchange: "mock".to_string(),
+            instrument: symbol.to_string(),
+            seq: None,
+            ts_recv_ms,
+            ts_exch_ms: None,
+            kind: MarketEventKind::Delta {
+                bids: vec![PriceLevel {
+                    price_ticks: 99,
+                    size: 0.7,
+                }],
+                asks: Vec::new(),
+            },
+        })
+    }
+
+    fn trade_event(symbol: &str, ts_recv_ms: i64) -> SourceEvent {
+        SourceEvent::Market(MarketEvent {
+            exchange: "mock".to_string(),
+            instrument: symbol.to_string(),
+            seq: None,
+            ts_recv_ms,
+            ts_exch_ms: None,
+            kind: MarketEventKind::Trade {
+                price_ticks: 100,
+                size: 0.1,
+                side: TradeSide::Buy,
+            },
+        })
+    }
+
+    async fn wait_for_feature_seq(
+        feature_rx: &mut broadcast::Receiver<FeatureSnapshot>,
+        min_seq: u64,
+    ) -> FeatureSnapshot {
+        loop {
+            let snapshot = timeout(Duration::from_secs(2), feature_rx.recv())
+                .await
+                .expect("feature receive timeout")
+                .expect("feature channel closed");
+            if snapshot.seq >= min_seq {
+                return snapshot;
+            }
+        }
+    }
+
+    async fn wait_for_tui_reset_snapshot(
+        tui_rx: &mut broadcast::Receiver<TuiBookSnapshot>,
+        ts_recv_ms: i64,
+    ) -> TuiBookSnapshot {
+        loop {
+            let snapshot = timeout(Duration::from_secs(2), tui_rx.recv())
+                .await
+                .expect("tui receive timeout")
+                .expect("tui channel closed");
+            if snapshot.ts_recv_ms == ts_recv_ms
+                && snapshot.bids.is_empty()
+                && snapshot.asks.is_empty()
+            {
+                return snapshot;
+            }
+        }
+    }
+
+    async fn wait_for_tui_tick_size(
+        tui_rx: &mut broadcast::Receiver<TuiBookSnapshot>,
+        expected_tick_size: f64,
+    ) -> TuiBookSnapshot {
+        loop {
+            let snapshot = timeout(Duration::from_secs(2), tui_rx.recv())
+                .await
+                .expect("tui receive timeout")
+                .expect("tui channel closed");
+            if (snapshot.tick_size - expected_tick_size).abs() < 1e-12 {
+                return snapshot;
+            }
+        }
+    }
+
+    fn drain_feature_rx(feature_rx: &mut broadcast::Receiver<FeatureSnapshot>) {
+        loop {
+            match feature_rx.try_recv() {
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+    }
+
+    fn drain_tui_rx(tui_rx: &mut broadcast::Receiver<TuiBookSnapshot>) {
+        loop {
+            match tui_rx.try_recv() {
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+    }
+
+    async fn shutdown_engine(shutdown_tx: watch::Sender<bool>, mut handles: Vec<JoinHandle<()>>) {
+        let _ = shutdown_tx.send(true);
+        while let Some(handle) = handles.pop() {
+            handle.await.expect("join symbol engine");
+        }
     }
 }

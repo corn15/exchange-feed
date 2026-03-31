@@ -32,6 +32,12 @@ pub enum MarketEventKind {
     },
 }
 
+impl MarketEventKind {
+    pub fn is_snapshot(&self) -> bool {
+        matches!(self, Self::Snapshot { .. })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarketEvent {
     pub exchange: String,
