@@ -103,9 +103,8 @@ The engine consumes a unified source event stream:
 
 - `metadata_upsert`
 - `market`
-- `instrument_reset`
 
-This is required for Polymarket rollover and runtime market rebinding.
+For Polymarket rollover and runtime market rebinding, a new `metadata_upsert` implicitly triggers actor-side reset/rebootstrap.
 
 ### FeatureSnapshot
 
@@ -170,14 +169,13 @@ Enable storage:
 Records are appended as JSON lines (`PersistedRecord`):
 
 - `metadata_upsert`
-- `instrument_reset`
 - `market_event`
 - `feature_snapshot` (available for later phases)
 
 Notes:
 
 - `FeatureSnapshot` is not persisted by default in the current runtime path.
-- Full L2 reconstruction is possible from `MetadataUpsert + InstrumentReset + Snapshot + Delta`.
+- Full L2 reconstruction is possible from `MetadataUpsert + Snapshot + Delta`.
 - For Polymarket, only the canonical `yes/up` book is stored. The complementary `no/down` book is derived by downstream consumers.
 
 ## CLI Notes

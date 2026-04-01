@@ -9,8 +9,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{PolymarketSourceConfig, PolymarketStreamConfig};
 use crate::model::{
-    InstrumentMetadata, InstrumentReset, MarketEvent, MarketEventKind, PriceLevel, SourceEvent,
-    TradeSide,
+    InstrumentMetadata, MarketEvent, MarketEventKind, PriceLevel, SourceEvent, TradeSide,
 };
 use crate::source::MarketDataSource;
 
@@ -19,6 +18,9 @@ use super::rest::PolymarketRestClient;
 use super::selector;
 use super::types::{BookSide, POLYMARKET_TICK_SIZE_RAW, ResolvedMarket, TickConverter};
 use super::ws::{self, MarketChannelMessage};
+
+const ROLLOVER_GRACE_SEC: i64 = 1;
+const IDLE_SELECTOR_SLEEP_SECS: u64 = 24 * 60 * 60;
 
 pub struct PolymarketSource {
     exchange: String,
@@ -35,6 +37,7 @@ struct StreamRuntime {
     current_metadata: Option<InstrumentMetadata>,
     last_sent_metadata_version: u64,
     next_metadata_version: u64,
+    next_selector_check_ts_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -59,6 +62,7 @@ impl PolymarketSource {
                 current_metadata: None,
                 last_sent_metadata_version: 0,
                 next_metadata_version: 1,
+                next_selector_check_ts_ms: None,
             })
             .collect();
 
@@ -88,6 +92,7 @@ impl PolymarketSource {
                 })?;
             let resolved = resolve_market(market)?;
             self.install_binding(index, resolved, now_ms())?;
+            self.schedule_next_rollover_check(index, now)?;
         }
 
         info!(
@@ -115,13 +120,50 @@ impl PolymarketSource {
         )?;
         match transition {
             MetadataTransition::Unchanged => {}
-            MetadataTransition::UpdateOnly(metadata) | MetadataTransition::Rebind(metadata) => {
+            MetadataTransition::Rebind(metadata) => {
                 self.streams[index].current_metadata = Some(metadata);
                 self.streams[index].next_metadata_version =
                     self.streams[index].next_metadata_version.saturating_add(1);
             }
         }
         Ok(())
+    }
+
+    fn schedule_next_rollover_check(
+        &mut self,
+        index: usize,
+        now: time::OffsetDateTime,
+    ) -> Result<()> {
+        let next =
+            selector::next_rollover_at(&self.streams[index].config, now, ROLLOVER_GRACE_SEC)?;
+        self.streams[index].next_selector_check_ts_ms =
+            next.map(|value| value.unix_timestamp().saturating_mul(1_000));
+        Ok(())
+    }
+
+    fn schedule_retry_check(&mut self, index: usize, now_ts_ms: i64) {
+        let retry_ms = i64::try_from(self.selector_poll_sec)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1_000);
+        self.streams[index].next_selector_check_ts_ms = Some(now_ts_ms.saturating_add(retry_ms));
+    }
+
+    fn next_selector_sleep_deadline(&self) -> tokio::time::Instant {
+        let Some(next_ts_ms) = self
+            .streams
+            .iter()
+            .filter_map(|stream| stream.next_selector_check_ts_ms)
+            .min()
+        else {
+            return tokio::time::Instant::now() + Duration::from_secs(IDLE_SELECTOR_SLEEP_SECS);
+        };
+        let now_ts_ms = now_ms();
+        let wait_ms = if next_ts_ms <= now_ts_ms {
+            0
+        } else {
+            u64::try_from(next_ts_ms - now_ts_ms).unwrap_or(u64::MAX)
+        };
+        tokio::time::Instant::now() + Duration::from_millis(wait_ms)
     }
 
     async fn emit_pending_metadata(&mut self, tx: &mpsc::Sender<SourceEvent>) -> Result<()> {
@@ -235,9 +277,8 @@ impl PolymarketSource {
             asset_count = asset_ids.len(),
             "polymarket websocket connected"
         );
-
-        let mut selector_tick = tokio::time::interval(Duration::from_secs(self.selector_poll_sec));
-        selector_tick.tick().await;
+        let selector_sleep = tokio::time::sleep_until(self.next_selector_sleep_deadline());
+        tokio::pin!(selector_sleep);
 
         let outcome = loop {
             tokio::select! {
@@ -246,10 +287,13 @@ impl PolymarketSource {
                         break Ok(SessionOutcome::Shutdown);
                     }
                 }
-                _ = selector_tick.tick() => {
-                    if self.poll_selectors(&tx).await? {
+                _ = &mut selector_sleep => {
+                    if self.poll_due_selectors(&tx).await? {
                         break Ok(SessionOutcome::Reconnect);
                     }
+                    selector_sleep
+                        .as_mut()
+                        .reset(self.next_selector_sleep_deadline());
                 }
                 maybe_raw = raw_rx.recv() => {
                     let Some(raw) = maybe_raw else {
@@ -406,85 +450,100 @@ impl PolymarketSource {
         Ok(grouped)
     }
 
-    async fn poll_selectors(&mut self, tx: &mpsc::Sender<SourceEvent>) -> Result<bool> {
+    async fn poll_due_selectors(&mut self, tx: &mpsc::Sender<SourceEvent>) -> Result<bool> {
         let now = time::OffsetDateTime::now_utc();
-        let ts_recv_ms = now_ms();
-        let mut reconnect_required = false;
-        let mut seen_reset_instruments = HashSet::new();
+        let now_ts_ms = now.unix_timestamp().saturating_mul(1_000);
+        let due_indices = self
+            .streams
+            .iter()
+            .enumerate()
+            .filter_map(|(index, stream)| match stream.next_selector_check_ts_ms {
+                Some(ts) if ts <= now_ts_ms => Some(index),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
 
-        for index in 0..self.streams.len() {
-            let slug = selector::resolve_slug(&self.streams[index].config, now)?;
-            let market = self
-                .rest
-                .fetch_market_by_slug(&slug)
-                .await
-                .with_context(|| {
-                    format!(
-                        "poll polymarket selector failed for instrument={} slug={slug}",
-                        self.streams[index].config.instrument
-                    )
-                })?;
-            let mut resolved = resolve_market(market)?;
-            if let Some(current) = self.streams[index].current_metadata.as_ref() {
-                if let Some(min_order_size) = current_min_order_size(current) {
-                    if (resolved.min_order_size - min_order_size).abs() < f64::EPSILON {
-                        resolved.min_order_size = min_order_size;
-                    }
-                }
-            }
-            let version = self.streams[index].next_metadata_version;
-            match classify_transition(
-                self.streams[index].current_metadata.as_ref(),
-                &self.exchange,
-                &self.streams[index].config.instrument,
-                version,
-                ts_recv_ms,
-                &resolved,
-            )? {
-                MetadataTransition::Unchanged => {}
-                MetadataTransition::UpdateOnly(metadata) => {
-                    self.streams[index].current_metadata = Some(metadata.clone());
-                    self.streams[index].next_metadata_version =
-                        self.streams[index].next_metadata_version.saturating_add(1);
-                    tx.send(SourceEvent::MetadataUpsert(metadata))
-                        .await
-                        .context("send polymarket metadata update failed")?;
-                    self.streams[index].last_sent_metadata_version =
-                        self.streams[index].next_metadata_version.saturating_sub(1);
-                }
-                MetadataTransition::Rebind(metadata) => {
-                    let instrument = metadata.instrument.clone();
-                    let version = metadata.version;
-                    self.streams[index].current_metadata = Some(metadata.clone());
-                    self.streams[index].next_metadata_version =
-                        self.streams[index].next_metadata_version.saturating_add(1);
-                    tx.send(SourceEvent::MetadataUpsert(metadata))
-                        .await
-                        .context("send polymarket rebind metadata failed")?;
-                    tx.send(SourceEvent::InstrumentReset(InstrumentReset {
-                        source: self.exchange.clone(),
-                        instrument: instrument.clone(),
-                        metadata_version: version,
-                        reason: "rollover".to_string(),
-                        ts_recv_ms,
-                    }))
-                    .await
-                    .context("send polymarket instrument reset failed")?;
-                    self.streams[index].last_sent_metadata_version =
-                        self.streams[index].next_metadata_version.saturating_sub(1);
+        if due_indices.is_empty() {
+            return Ok(false);
+        }
+
+        let mut reconnect_required = false;
+        let mut seen_rebind_instruments = HashSet::new();
+
+        for index in due_indices {
+            match self.poll_selector_for_stream(index, now, tx).await {
+                Ok(Some(instrument)) => {
                     reconnect_required = true;
-                    seen_reset_instruments.insert(instrument);
+                    seen_rebind_instruments.insert(instrument);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let instrument = self.streams[index].config.instrument.clone();
+                    warn!(
+                        instrument = %instrument,
+                        retry_sec = self.selector_poll_sec,
+                        error = %error,
+                        "selector check failed; scheduling retry"
+                    );
+                    self.schedule_retry_check(index, now_ts_ms);
                 }
             }
         }
 
         if reconnect_required {
             info!(
-                instrument_count = seen_reset_instruments.len(),
+                instrument_count = seen_rebind_instruments.len(),
                 "polymarket selector detected market rebinding"
             );
         }
         Ok(reconnect_required)
+    }
+
+    async fn poll_selector_for_stream(
+        &mut self,
+        index: usize,
+        now: time::OffsetDateTime,
+        tx: &mpsc::Sender<SourceEvent>,
+    ) -> Result<Option<String>> {
+        let slug = selector::resolve_slug(&self.streams[index].config, now)?;
+        let market = self
+            .rest
+            .fetch_market_by_slug(&slug)
+            .await
+            .with_context(|| {
+                format!(
+                    "poll polymarket selector failed for instrument={} slug={slug}",
+                    self.streams[index].config.instrument
+                )
+            })?;
+        let resolved = resolve_market(market)?;
+        let version = self.streams[index].next_metadata_version;
+
+        let rebind_instrument = match classify_transition(
+            self.streams[index].current_metadata.as_ref(),
+            &self.exchange,
+            &self.streams[index].config.instrument,
+            version,
+            now.unix_timestamp().saturating_mul(1_000),
+            &resolved,
+        )? {
+            MetadataTransition::Unchanged => None,
+            MetadataTransition::Rebind(metadata) => {
+                let instrument = metadata.instrument.clone();
+                self.streams[index].current_metadata = Some(metadata.clone());
+                self.streams[index].next_metadata_version =
+                    self.streams[index].next_metadata_version.saturating_add(1);
+                tx.send(SourceEvent::MetadataUpsert(metadata))
+                    .await
+                    .context("send polymarket rebind metadata failed")?;
+                self.streams[index].last_sent_metadata_version =
+                    self.streams[index].next_metadata_version.saturating_sub(1);
+                Some(instrument)
+            }
+        };
+
+        self.schedule_next_rollover_check(index, now)?;
+        Ok(rebind_instrument)
     }
 }
 
@@ -548,15 +607,6 @@ fn canonical_token_id(metadata: &InstrumentMetadata) -> Result<&str> {
         crate::model::InstrumentMetadataKind::Spot(_) => {
             Err(anyhow!("unexpected spot metadata for polymarket stream"))
         }
-    }
-}
-
-fn current_min_order_size(metadata: &InstrumentMetadata) -> Option<f64> {
-    match &metadata.kind {
-        crate::model::InstrumentMetadataKind::BinaryComplementary(value) => {
-            Some(value.min_order_size)
-        }
-        crate::model::InstrumentMetadataKind::Spot(_) => None,
     }
 }
 

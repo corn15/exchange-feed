@@ -8,7 +8,6 @@ use crate::model::PriceLevel;
 
 pub const POLYMARKET_TICK_SIZE: f64 = 0.0001;
 pub const POLYMARKET_TICK_SIZE_RAW: &str = "0.0001";
-pub const POLYMARKET_MARKET_MODEL: &str = "binary_complementary";
 
 #[derive(Debug, Clone)]
 pub struct ResolvedMarket {

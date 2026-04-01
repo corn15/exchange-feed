@@ -2,14 +2,11 @@ use anyhow::{Result, bail};
 
 use crate::model::{BinaryComplementaryMetadata, InstrumentMetadata, InstrumentMetadataKind};
 
-use super::types::{
-    GammaMarketResponse, POLYMARKET_MARKET_MODEL, POLYMARKET_TICK_SIZE, ResolvedMarket,
-};
+use super::types::{GammaMarketResponse, POLYMARKET_TICK_SIZE, ResolvedMarket};
 
 #[derive(Debug, Clone)]
 pub enum MetadataTransition {
     Unchanged,
-    UpdateOnly(InstrumentMetadata),
     Rebind(InstrumentMetadata),
 }
 
@@ -87,7 +84,6 @@ pub fn build_metadata(
             tick_size: POLYMARKET_TICK_SIZE,
             min_order_size: market.min_order_size,
             end_ts_ms: market.end_ts_ms,
-            market_model: POLYMARKET_MARKET_MODEL.to_string(),
         }),
     }
 }
@@ -115,16 +111,9 @@ pub fn classify_transition(
     };
 
     if same_binding(current_kind, next_kind) {
-        if current_kind.min_order_size == next_kind.min_order_size
-            && current_kind.end_ts_ms == next_kind.end_ts_ms
-        {
-            Ok(MetadataTransition::Unchanged)
-        } else {
-            Ok(MetadataTransition::UpdateOnly(next))
-        }
-    } else {
-        Ok(MetadataTransition::Rebind(next))
+        return Ok(MetadataTransition::Unchanged);
     }
+    Ok(MetadataTransition::Rebind(next))
 }
 
 fn same_binding(current: &BinaryComplementaryMetadata, next: &BinaryComplementaryMetadata) -> bool {
@@ -133,7 +122,6 @@ fn same_binding(current: &BinaryComplementaryMetadata, next: &BinaryComplementar
         && current.canonical_outcome == next.canonical_outcome
         && current.canonical_token_id == next.canonical_token_id
         && current.complement_token_id == next.complement_token_id
-        && current.market_model == next.market_model
 }
 
 fn parse_market_end_ts_ms(market: &GammaMarketResponse) -> Result<i64> {
@@ -194,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn min_order_size_change_is_metadata_update_without_rebind() {
+    fn min_order_size_change_is_ignored_when_binding_is_same() {
         let resolved = resolve_market(sample_market()).expect("resolve market");
         let current = build_metadata("polymarket", "poly_btc_15m", 1, 1000, &resolved);
 
@@ -210,7 +198,7 @@ mod tests {
         )
         .expect("classify transition")
         {
-            MetadataTransition::UpdateOnly(value) => assert_eq!(value.version, 2),
+            MetadataTransition::Unchanged => {}
             other => panic!("unexpected transition: {other:?}"),
         }
     }

@@ -131,55 +131,29 @@ pub fn spawn_symbol_engines(
 
                                 let is_initial_metadata = metadata.is_none();
                                 let tick_size = value.kind.tick_size();
+                                let metadata_ts_recv_ms = value.ts_recv_ms;
                                 metadata = Some(value);
+                                book = L2OrderBook::default();
+                                features = Some(new_feature_computer(
+                                    feature_tuning,
+                                    tick_size,
+                                    &exchange,
+                                    &symbol,
+                                ));
+                                lifecycle = SymbolLifecycle::AwaitingSnapshot;
 
-                                if features.is_none() {
-                                    features = Some(new_feature_computer(
-                                        feature_tuning,
-                                        tick_size,
-                                        &exchange,
-                                        &symbol,
-                                    ));
-                                }
-
-                                if is_initial_metadata {
-                                    lifecycle = SymbolLifecycle::AwaitingSnapshot;
-                                }
-                            }
-                            SourceEvent::InstrumentReset(value) => {
-                                if let Some(current_metadata) = &metadata {
-                                    if current_metadata.version != value.metadata_version {
-                                        warn!(
-                                            symbol = %symbol,
-                                            expected = current_metadata.version,
-                                            got = value.metadata_version,
-                                            "reset metadata version mismatch"
-                                        );
-                                    }
-
-                                    let tick_size = current_metadata.kind.tick_size();
-                                    book = L2OrderBook::default();
-                                    features = Some(new_feature_computer(
-                                        feature_tuning,
-                                        tick_size,
-                                        &exchange,
-                                        &symbol,
-                                    ));
-                                    lifecycle = SymbolLifecycle::AwaitingSnapshot;
-
+                                if !is_initial_metadata {
                                     if let Some(tui_tx) = &tui_tx {
                                         let _ = tui_tx.send(TuiBookSnapshot {
                                             exchange: exchange.clone(),
                                             instrument: symbol.clone(),
                                             seq,
-                                            ts_recv_ms: value.ts_recv_ms,
+                                            ts_recv_ms: metadata_ts_recv_ms,
                                             tick_size,
                                             bids: Vec::new(),
                                             asks: Vec::new(),
                                         });
                                     }
-                                } else {
-                                    warn!(symbol = %symbol, "dropping reset because metadata is not initialized");
                                 }
                             }
                             SourceEvent::Market(value) => {
@@ -292,7 +266,6 @@ fn persisted_record_for_source_event(event: &SourceEvent) -> PersistedRecord {
     match event {
         SourceEvent::MetadataUpsert(value) => PersistedRecord::MetadataUpsert(value.clone()),
         SourceEvent::Market(value) => PersistedRecord::MarketEvent(value.clone()),
-        SourceEvent::InstrumentReset(value) => PersistedRecord::InstrumentReset(value.clone()),
     }
 }
 
@@ -333,8 +306,8 @@ mod tests {
         RuntimeConfig, StorageRuntimeConfig, TuiRuntimeConfig,
     };
     use crate::model::{
-        FeatureSnapshot, InstrumentMetadata, InstrumentMetadataKind, InstrumentReset, MarketEvent,
-        MarketEventKind, PriceLevel, SourceEvent, SpotMetadata, TradeSide, TuiBookSnapshot,
+        FeatureSnapshot, InstrumentMetadata, InstrumentMetadataKind, MarketEvent, MarketEventKind,
+        PriceLevel, SourceEvent, SpotMetadata, TradeSide, TuiBookSnapshot,
     };
 
     use super::spawn_symbol_engines;
@@ -372,7 +345,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reset_clears_book_and_requires_fresh_snapshot() {
+    async fn metadata_upsert_after_live_clears_book_and_requires_fresh_snapshot() {
         let (tx, mut feature_rx, mut tui_rx, shutdown_tx, handles) =
             setup_single_symbol_engine("BTCUSDT").await;
 
@@ -390,19 +363,16 @@ mod tests {
         drain_feature_rx(&mut feature_rx);
         drain_tui_rx(&mut tui_rx);
 
-        tx.send(SourceEvent::InstrumentReset(InstrumentReset {
-            source: "mock".to_string(),
-            instrument: "BTCUSDT".to_string(),
-            metadata_version: 1,
-            reason: "test_reset".to_string(),
-            ts_recv_ms: 2_020,
-        }))
+        tx.send(SourceEvent::MetadataUpsert(spot_metadata(
+            "BTCUSDT", 2, 0.1, 2_020,
+        )))
         .await
-        .expect("send reset");
+        .expect("send rebinding metadata");
 
         let reset_snapshot = wait_for_tui_reset_snapshot(&mut tui_rx, 2_020).await;
         assert!(reset_snapshot.bids.is_empty());
         assert!(reset_snapshot.asks.is_empty());
+        assert!((reset_snapshot.tick_size - 0.1).abs() < 1e-12);
 
         tx.send(delta_event("BTCUSDT", 2_030))
             .await
@@ -415,7 +385,7 @@ mod tests {
             timeout(Duration::from_millis(250), feature_rx.recv())
                 .await
                 .is_err(),
-            "feature stream should stay idle after reset until snapshot bootstrap"
+            "feature stream should stay idle after metadata reset until snapshot bootstrap"
         );
 
         tx.send(snapshot_event("BTCUSDT", 2_040, 99, 102))
@@ -424,35 +394,6 @@ mod tests {
 
         let second = wait_for_feature_seq(&mut feature_rx, 2).await;
         assert_eq!(second.seq, 2);
-
-        shutdown_engine(shutdown_tx, handles).await;
-    }
-
-    #[tokio::test]
-    async fn metadata_tick_size_update_changes_tui_scaling_without_reset() {
-        let (tx, mut feature_rx, mut tui_rx, shutdown_tx, handles) =
-            setup_single_symbol_engine("BTCUSDT").await;
-
-        tx.send(SourceEvent::MetadataUpsert(spot_metadata(
-            "BTCUSDT", 1, 0.01, 3_000,
-        )))
-        .await
-        .expect("send metadata");
-        tx.send(snapshot_event("BTCUSDT", 3_010, 100, 101))
-            .await
-            .expect("send bootstrap snapshot");
-
-        let _ = wait_for_feature_seq(&mut feature_rx, 1).await;
-        let first_tui = wait_for_tui_tick_size(&mut tui_rx, 0.01).await;
-        assert!((first_tui.tick_size - 0.01).abs() < 1e-12);
-
-        drain_tui_rx(&mut tui_rx);
-        tx.send(SourceEvent::MetadataUpsert(spot_metadata(
-            "BTCUSDT", 2, 0.1, 3_020,
-        )))
-        .await
-        .expect("send metadata tick update");
-
         let second_tui = wait_for_tui_tick_size(&mut tui_rx, 0.1).await;
         assert!((second_tui.tick_size - 0.1).abs() < 1e-12);
 

@@ -94,16 +94,6 @@ pub struct BinaryComplementaryMetadata {
     pub tick_size: f64,
     pub min_order_size: f64,
     pub end_ts_ms: i64,
-    pub market_model: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InstrumentReset {
-    pub source: String,
-    pub instrument: String,
-    pub metadata_version: u64,
-    pub reason: String,
-    pub ts_recv_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,7 +101,6 @@ pub struct InstrumentReset {
 pub enum SourceEvent {
     MetadataUpsert(InstrumentMetadata),
     Market(MarketEvent),
-    InstrumentReset(InstrumentReset),
 }
 
 impl SourceEvent {
@@ -119,7 +108,6 @@ impl SourceEvent {
         match self {
             Self::MetadataUpsert(value) => &value.instrument,
             Self::Market(value) => &value.instrument,
-            Self::InstrumentReset(value) => &value.instrument,
         }
     }
 }
@@ -160,7 +148,6 @@ pub struct TuiBookSnapshot {
 #[serde(tag = "record_type", rename_all = "snake_case")]
 pub enum PersistedRecord {
     MetadataUpsert(InstrumentMetadata),
-    InstrumentReset(InstrumentReset),
     MarketEvent(MarketEvent),
     FeatureSnapshot(FeatureSnapshot),
 }
@@ -195,27 +182,6 @@ mod tests {
                 assert_eq!(value.instrument, "BTCUSDT");
                 assert_eq!(value.version, 1);
                 assert_eq!(value.kind.tick_size(), 0.01);
-            }
-            _ => panic!("unexpected persisted record variant"),
-        }
-    }
-
-    #[test]
-    fn persisted_record_reset_round_trip() {
-        let original = PersistedRecord::InstrumentReset(InstrumentReset {
-            source: "polymarket".to_string(),
-            instrument: "poly_btc_15m".to_string(),
-            metadata_version: 9,
-            reason: "rollover".to_string(),
-            ts_recv_ms: 1_700_000_000_001,
-        });
-        let line = serde_json::to_string(&original).expect("serialize reset record");
-        let decoded: PersistedRecord = serde_json::from_str(&line).expect("deserialize reset");
-
-        match decoded {
-            PersistedRecord::InstrumentReset(value) => {
-                assert_eq!(value.instrument, "poly_btc_15m");
-                assert_eq!(value.metadata_version, 9);
             }
             _ => panic!("unexpected persisted record variant"),
         }

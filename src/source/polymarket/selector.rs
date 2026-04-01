@@ -17,6 +17,32 @@ pub fn resolve_slug(stream: &PolymarketStreamConfig, now: OffsetDateTime) -> Res
     }
 }
 
+pub fn next_rollover_at(
+    stream: &PolymarketStreamConfig,
+    now: OffsetDateTime,
+    grace_sec: i64,
+) -> Result<Option<OffsetDateTime>> {
+    if grace_sec < 0 {
+        bail!("selector grace must be >= 0");
+    }
+    match stream.mode {
+        PolymarketSelectorMode::StaticSlug => Ok(None),
+        PolymarketSelectorMode::CryptoTimeBucket => {
+            let timeframe = stream
+                .timeframe
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("missing timeframe for {}", stream.instrument))?;
+            let bucket_end_epoch = next_bucket_end_epoch(timeframe, now)?;
+            let check_epoch = bucket_end_epoch
+                .checked_add(grace_sec)
+                .ok_or_else(|| anyhow::anyhow!("rollover deadline overflow"))?;
+            let check_at = OffsetDateTime::from_unix_timestamp(check_epoch)
+                .map_err(|error| anyhow::anyhow!("invalid rollover deadline: {error}"))?;
+            Ok(Some(check_at))
+        }
+    }
+}
+
 fn resolve_crypto_time_bucket_slug(
     stream: &PolymarketStreamConfig,
     now: OffsetDateTime,
@@ -30,9 +56,7 @@ fn resolve_crypto_time_bucket_slug(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("missing slug_template for {}", stream.instrument))?;
 
-    let bucket_seconds = parse_timeframe_seconds(timeframe)?;
-    let now_epoch = now.unix_timestamp();
-    let bucket_end_epoch = ((now_epoch / bucket_seconds) + 1) * bucket_seconds;
+    let bucket_end_epoch = next_bucket_end_epoch(timeframe, now)?;
     let bucket_end = chrono::Utc
         .timestamp_opt(bucket_end_epoch, 0)
         .single()
@@ -82,6 +106,12 @@ fn resolve_crypto_time_bucket_slug(
     Ok(slug)
 }
 
+fn next_bucket_end_epoch(timeframe: &str, now: OffsetDateTime) -> Result<i64> {
+    let bucket_seconds = parse_timeframe_seconds(timeframe)?;
+    let now_epoch = now.unix_timestamp();
+    Ok(((now_epoch / bucket_seconds) + 1) * bucket_seconds)
+}
+
 fn parse_timeframe_seconds(raw: &str) -> Result<i64> {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.len() < 2 {
@@ -127,6 +157,21 @@ mod tests {
     }
 
     #[test]
+    fn static_slug_has_no_rollover_deadline() {
+        let stream = PolymarketStreamConfig {
+            instrument: "poly_manual".to_string(),
+            mode: PolymarketSelectorMode::StaticSlug,
+            base: None,
+            timeframe: None,
+            slug_template: None,
+            slug: Some("bitboy-convicted".to_string()),
+        };
+        let now = OffsetDateTime::from_unix_timestamp(1_743_500_111).expect("time");
+        let deadline = next_rollover_at(&stream, now, 1).expect("resolve deadline");
+        assert!(deadline.is_none());
+    }
+
+    #[test]
     fn crypto_time_bucket_supports_end_epoch_template() {
         let stream = PolymarketStreamConfig {
             instrument: "poly_btc_15m".to_string(),
@@ -154,5 +199,22 @@ mod tests {
         let now = OffsetDateTime::from_unix_timestamp(1_743_500_111).expect("time");
         let slug = resolve_slug(&stream, now).expect("resolve crypto bucket slug");
         assert_eq!(slug, "ethereum-up-or-down-apr-1-6am-et");
+    }
+
+    #[test]
+    fn crypto_time_bucket_rollover_deadline_adds_grace_seconds() {
+        let stream = PolymarketStreamConfig {
+            instrument: "poly_btc_15m".to_string(),
+            mode: PolymarketSelectorMode::CryptoTimeBucket,
+            base: Some("BTC".to_string()),
+            timeframe: Some("15m".to_string()),
+            slug_template: Some("btc-updown-15m-{end_epoch}".to_string()),
+            slug: None,
+        };
+        let now = OffsetDateTime::from_unix_timestamp(1_743_500_111).expect("time");
+        let deadline = next_rollover_at(&stream, now, 1)
+            .expect("resolve deadline")
+            .expect("deadline exists");
+        assert_eq!(deadline.unix_timestamp(), 1_743_500_701);
     }
 }
