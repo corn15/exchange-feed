@@ -10,6 +10,8 @@ tonic-build = "0.12"
 [dependencies]
 anyhow = "1.0"
 async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 crossterm = "0.28"
 futures-util = "0.3"
@@ -20,7 +22,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 toml = "0.9"
-time = { version = "0.3", features = ["parsing"] }
+time = { version = "0.3", features = ["macros", "parsing"] }
 tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "fs", "io-util", "net"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }

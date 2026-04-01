@@ -4,11 +4,12 @@ L2 order book + feature engine (multi-symbol) with:
 
 - Binance Spot adapter (`depth@100ms` + `aggTrade`)
 - Coinbase Spot adapter (`level2` + `market_trades`)
+- Polymarket adapter (binary complementary, canonical `yes/up` book only)
 - Strategy-facing aggregated `FeatureSnapshot` stream (local + cross-region via gRPC streaming)
 - Local TUI visualization (top-N book + features)
 - Append-only JSONL storage for deterministic replay/rebuild (MarketEvent-driven)
 
-Project status: v0 skeleton (Polymarket + replay CLI still pending).
+Project status: Phase 4 Polymarket source support is in place; replay CLI and remote metadata are still pending.
 
 ## Quickstart
 
@@ -37,6 +38,13 @@ Coinbase Spot + gRPC streaming + storage:
 ```bash
 ./target/release/exchange-feed \
   --config config/examples/coinbase.toml
+```
+
+Polymarket source:
+
+```bash
+./target/release/exchange-feed \
+  --config config/examples/polymarket.toml
 ```
 
 CLI overrides (`toml < cli`):
@@ -73,6 +81,7 @@ Canonical price key is `price_ticks: i64` (tick index).
   - `mock`: fixed `tick_size = 0.01`
   - `binance-spot`: from `exchangeInfo` `PRICE_FILTER.tickSize`
   - `coinbase-spot`: from public product metadata `price_increment`
+  - `polymarket`: fixed feed-side `tick_size = 0.0001`
 
 ### MarketEvent
 
@@ -87,6 +96,16 @@ Each event includes:
 - `ts_recv_ms`: local receive timestamp
 - `ts_exch_ms`: exchange timestamp when available
 - `seq`: optional exchange sequence/id
+
+### SourceEvent
+
+The engine consumes a unified source event stream:
+
+- `metadata_upsert`
+- `market`
+- `instrument_reset`
+
+This is required for Polymarket rollover and runtime market rebinding.
 
 ### FeatureSnapshot
 
@@ -150,13 +169,16 @@ Enable storage:
 
 Records are appended as JSON lines (`PersistedRecord`):
 
-- `instrument_spec`: `{ exchange, instrument, tick_size }`
-- `market_event`: normalized events (Snapshot/Delta/Trade)
+- `metadata_upsert`
+- `instrument_reset`
+- `market_event`
+- `feature_snapshot` (available for later phases)
 
 Notes:
 
-- `FeatureSnapshot` is not persisted by default in v0.
-- Full L2 reconstruction is possible from `Snapshot + Delta` (and tick size from instrument specs).
+- `FeatureSnapshot` is not persisted by default in the current runtime path.
+- Full L2 reconstruction is possible from `MetadataUpsert + InstrumentReset + Snapshot + Delta`.
+- For Polymarket, only the canonical `yes/up` book is stored. The complementary `no/down` book is derived by downstream consumers.
 
 ## CLI Notes
 
@@ -173,10 +195,10 @@ Configuration examples:
 - `config/examples/mock.toml`
 - `config/examples/binance.toml`
 - `config/examples/coinbase.toml`
-- `config/examples/polymarket.stub.toml` (schema-only in Phase 2)
+- `config/examples/polymarket.toml`
 
 ## Roadmap
 
-- Polymarket adapter (normalized `MarketEvent`)
 - Replay command (read JSONL, rebuild book, recompute features)
+- Remote metadata stream for downstream consumers
 - Optional NATS publisher (keeping core engine unchanged)

@@ -1,6 +1,7 @@
 pub mod binance_spot;
 pub mod coinbase_spot;
 pub mod mock;
+pub mod polymarket;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -47,11 +48,13 @@ pub fn build_source(config: &RuntimeConfig) -> Result<Box<dyn MarketDataSource>>
             rest_base_url.clone(),
             ws_base_url.clone(),
         )),
-        ActiveSourceConfig::Polymarket { .. } => {
-            anyhow::bail!(
-                "source.kind=polymarket is configured but source implementation is not available yet"
-            )
-        }
+        ActiveSourceConfig::Polymarket {
+            config: poly_config,
+            ..
+        } => Box::new(polymarket::PolymarketSource::new(
+            config.exchange().to_string(),
+            poly_config.clone(),
+        )),
     };
     Ok(source)
 }

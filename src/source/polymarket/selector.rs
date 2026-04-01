@@ -1,0 +1,158 @@
+use anyhow::{Result, bail};
+use chrono::{Datelike, TimeZone, Timelike};
+use chrono_tz::America::New_York;
+use time::OffsetDateTime;
+
+use crate::config::{PolymarketSelectorMode, PolymarketStreamConfig};
+
+pub fn resolve_slug(stream: &PolymarketStreamConfig, now: OffsetDateTime) -> Result<String> {
+    match stream.mode {
+        PolymarketSelectorMode::StaticSlug => stream
+            .slug
+            .as_ref()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("missing static slug for {}", stream.instrument)),
+        PolymarketSelectorMode::CryptoTimeBucket => resolve_crypto_time_bucket_slug(stream, now),
+    }
+}
+
+fn resolve_crypto_time_bucket_slug(
+    stream: &PolymarketStreamConfig,
+    now: OffsetDateTime,
+) -> Result<String> {
+    let timeframe = stream
+        .timeframe
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("missing timeframe for {}", stream.instrument))?;
+    let template = stream
+        .slug_template
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("missing slug_template for {}", stream.instrument))?;
+
+    let bucket_seconds = parse_timeframe_seconds(timeframe)?;
+    let now_epoch = now.unix_timestamp();
+    let bucket_end_epoch = ((now_epoch / bucket_seconds) + 1) * bucket_seconds;
+    let bucket_end = chrono::Utc
+        .timestamp_opt(bucket_end_epoch, 0)
+        .single()
+        .ok_or_else(|| anyhow::anyhow!("invalid bucket end timestamp: {bucket_end_epoch}"))?;
+    let bucket_end_et = bucket_end.with_timezone(&New_York);
+
+    let hour_12 = match bucket_end_et.hour() % 12 {
+        0 => 12,
+        value => value,
+    };
+    let replacements = [
+        ("{end_epoch}", bucket_end_epoch.to_string()),
+        ("{year}", bucket_end_et.year().to_string()),
+        (
+            "{month}",
+            bucket_end_et.format("%b").to_string().to_ascii_lowercase(),
+        ),
+        ("{day}", bucket_end_et.day().to_string()),
+        ("{day2}", format!("{:02}", bucket_end_et.day())),
+        ("{hour}", hour_12.to_string()),
+        ("{hour2}", format!("{hour_12:02}")),
+        ("{hour24}", bucket_end_et.hour().to_string()),
+        ("{hour24_2}", format!("{:02}", bucket_end_et.hour())),
+        ("{minute}", bucket_end_et.minute().to_string()),
+        ("{minute2}", format!("{:02}", bucket_end_et.minute())),
+        (
+            "{ampm}",
+            if bucket_end_et.hour() < 12 {
+                "am".to_string()
+            } else {
+                "pm".to_string()
+            },
+        ),
+    ];
+
+    let mut slug = template.to_string();
+    for (key, value) in replacements {
+        slug = slug.replace(key, &value);
+    }
+    if slug.contains('{') || slug.contains('}') {
+        bail!(
+            "unsupported placeholder in slug_template for {}: {}",
+            stream.instrument,
+            template
+        );
+    }
+    Ok(slug)
+}
+
+fn parse_timeframe_seconds(raw: &str) -> Result<i64> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.len() < 2 {
+        bail!("invalid polymarket timeframe: {raw}");
+    }
+    let (number, unit) = trimmed.split_at(trimmed.len() - 1);
+    let value = number
+        .parse::<i64>()
+        .map_err(|err| anyhow::anyhow!("invalid polymarket timeframe {raw}: {err}"))?;
+    if value <= 0 {
+        bail!("timeframe must be positive: {raw}");
+    }
+    let seconds = match unit {
+        "m" => value * 60,
+        "h" => value * 60 * 60,
+        "d" => value * 60 * 60 * 24,
+        _ => bail!("unsupported polymarket timeframe unit in {raw}"),
+    };
+    Ok(seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PolymarketStreamConfig;
+
+    #[test]
+    fn static_slug_returns_literal_slug() {
+        let stream = PolymarketStreamConfig {
+            instrument: "poly_manual".to_string(),
+            mode: PolymarketSelectorMode::StaticSlug,
+            base: None,
+            timeframe: None,
+            slug_template: None,
+            slug: Some("bitboy-convicted".to_string()),
+        };
+        let slug = resolve_slug(
+            &stream,
+            OffsetDateTime::from_unix_timestamp(1_743_495_000).expect("time"),
+        )
+        .expect("resolve static slug");
+        assert_eq!(slug, "bitboy-convicted");
+    }
+
+    #[test]
+    fn crypto_time_bucket_supports_end_epoch_template() {
+        let stream = PolymarketStreamConfig {
+            instrument: "poly_btc_15m".to_string(),
+            mode: PolymarketSelectorMode::CryptoTimeBucket,
+            base: Some("BTC".to_string()),
+            timeframe: Some("15m".to_string()),
+            slug_template: Some("btc-updown-15m-{end_epoch}".to_string()),
+            slug: None,
+        };
+        let now = OffsetDateTime::from_unix_timestamp(1_743_500_111).expect("time");
+        let slug = resolve_slug(&stream, now).expect("resolve crypto bucket slug");
+        assert_eq!(slug, "btc-updown-15m-1743500700");
+    }
+
+    #[test]
+    fn crypto_time_bucket_supports_et_placeholders() {
+        let stream = PolymarketStreamConfig {
+            instrument: "poly_eth_1h".to_string(),
+            mode: PolymarketSelectorMode::CryptoTimeBucket,
+            base: Some("ETH".to_string()),
+            timeframe: Some("1h".to_string()),
+            slug_template: Some("ethereum-up-or-down-{month}-{day}-{hour}{ampm}-et".to_string()),
+            slug: None,
+        };
+        let now = OffsetDateTime::from_unix_timestamp(1_743_500_111).expect("time");
+        let slug = resolve_slug(&stream, now).expect("resolve crypto bucket slug");
+        assert_eq!(slug, "ethereum-up-or-down-apr-1-6am-et");
+    }
+}

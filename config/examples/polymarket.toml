@@ -9,6 +9,11 @@ clob_base_url = "https://clob.polymarket.com"
 ws_url = "wss://clob.polymarket.com/ws/market"
 
 [[source.polymarket.streams]]
+instrument = "poly_manual"
+mode = "static_slug"
+slug = "bitboy-convicted"
+
+[[source.polymarket.streams]]
 instrument = "poly_btc_15m"
 mode = "crypto_time_bucket"
 base = "BTC"
@@ -38,3 +43,6 @@ grpc_bind = "0.0.0.0:50051"
 enabled = false
 depth_levels = 20
 broadcast_capacity = 2048
+
+[storage]
+path = "/tmp/exchange-feed-polymarket.jsonl"
