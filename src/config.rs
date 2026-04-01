@@ -78,7 +78,6 @@ pub enum ActiveSourceConfig {
         ws_base_url: String,
     },
     Polymarket {
-        symbols: Vec<String>,
         config: PolymarketSourceConfig,
     },
 }
@@ -97,12 +96,17 @@ impl ActiveSourceConfig {
         self.kind().exchange_name()
     }
 
-    pub fn symbols(&self) -> &[String] {
+    pub fn symbols(&self) -> Vec<String> {
         match self {
             Self::Mock { symbols }
             | Self::BinanceSpot { symbols, .. }
-            | Self::CoinbaseSpot { symbols, .. }
-            | Self::Polymarket { symbols, .. } => symbols,
+            | Self::CoinbaseSpot { symbols, .. } => symbols.clone(),
+            Self::Polymarket { config } => config
+                .streams
+                .iter()
+                .map(|stream| stream.instrument.trim().to_string())
+                .filter(|instrument| !instrument.is_empty())
+                .collect(),
         }
     }
 }
@@ -157,7 +161,7 @@ impl RuntimeConfig {
         self.source.exchange_name()
     }
 
-    pub fn symbols(&self) -> &[String] {
+    pub fn symbols(&self) -> Vec<String> {
         self.source.symbols()
     }
 
@@ -177,10 +181,11 @@ impl RuntimeConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.symbols().is_empty() {
+        let symbols = self.symbols();
+        if symbols.is_empty() {
             bail!("source symbols must not be empty");
         }
-        ensure_unique_non_empty_symbols(self.symbols())?;
+        ensure_unique_non_empty_symbols(&symbols)?;
 
         if self.feature.micro_vwap_levels == 0 {
             bail!("feature.micro_vwap_levels must be > 0");
@@ -403,8 +408,6 @@ pub struct PolymarketStreamConfig {
     pub instrument: String,
     pub mode: PolymarketSelectorMode,
     #[serde(default)]
-    pub base: Option<String>,
-    #[serde(default)]
     pub timeframe: Option<String>,
     #[serde(default)]
     pub slug_template: Option<String>,
@@ -549,10 +552,7 @@ fn build_active_source_config(source: &SourceFileConfig) -> Result<ActiveSourceC
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("source.polymarket table is required"))?
                 .clone();
-            Ok(ActiveSourceConfig::Polymarket {
-                symbols: normalize_polymarket_instruments(&config.streams),
-                config,
-            })
+            Ok(ActiveSourceConfig::Polymarket { config })
         }
     }
 }
@@ -589,10 +589,6 @@ fn validate_polymarket_config(config: &PolymarketSourceConfig) -> Result<()> {
 
         match stream.mode {
             PolymarketSelectorMode::CryptoTimeBucket => {
-                require_non_empty_option(
-                    stream.base.as_ref(),
-                    &format!("source.polymarket.streams[{index}].base"),
-                )?;
                 require_non_empty_option(
                     stream.timeframe.as_ref(),
                     &format!("source.polymarket.streams[{index}].timeframe"),
@@ -633,14 +629,6 @@ fn normalize_symbols(input: &[String], uppercase: bool) -> Vec<String> {
                 trimmed.to_string()
             }
         })
-        .filter(|value| !value.is_empty())
-        .collect()
-}
-
-fn normalize_polymarket_instruments(streams: &[PolymarketStreamConfig]) -> Vec<String> {
-    streams
-        .iter()
-        .map(|value| value.instrument.trim().to_string())
         .filter(|value| !value.is_empty())
         .collect()
 }
@@ -761,7 +749,7 @@ snapshot_limit = 1200
 
         let runtime = RuntimeConfig::from_cli(&cli).expect("load runtime config");
         assert_eq!(runtime.exchange(), "binance");
-        assert_eq!(runtime.symbols(), ["BTCUSDT"]);
+        assert_eq!(runtime.symbols(), vec!["BTCUSDT".to_string()]);
         match &runtime.source {
             ActiveSourceConfig::BinanceSpot { snapshot_limit, .. } => {
                 assert_eq!(*snapshot_limit, 1200);
@@ -880,9 +868,8 @@ ws_url = "wss://clob.polymarket.com/ws/market"
 [[source.polymarket.streams]]
 instrument = "poly_btc_15m"
 mode = "crypto_time_bucket"
-base = "BTC"
 timeframe = "15m"
-slug_template = "btc-updown-15m-{end_epoch}"
+slug_template = "btc-updown-15m-{start_epoch}"
 "#;
         let path = write_temp_config(config, "polymarket");
         let cli = Cli {
@@ -895,9 +882,9 @@ slug_template = "btc-updown-15m-{end_epoch}"
 
         let runtime = RuntimeConfig::from_cli(&cli).expect("load runtime config");
         assert_eq!(runtime.source.kind(), SourceKind::Polymarket);
-        assert_eq!(runtime.symbols(), ["poly_btc_15m"]);
+        assert_eq!(runtime.symbols(), vec!["poly_btc_15m".to_string()]);
         match &runtime.source {
-            ActiveSourceConfig::Polymarket { config, .. } => {
+            ActiveSourceConfig::Polymarket { config } => {
                 assert_eq!(config.streams.len(), 1);
             }
             _ => panic!("unexpected source variant"),

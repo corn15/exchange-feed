@@ -64,7 +64,6 @@ pub fn spawn_symbol_engines(
         let feature_tx = feature_tx.clone();
         let tui_tx = tui_tx.clone();
         let exchange = config.exchange().to_string();
-        let symbol = symbol.clone();
         let feature_tuning = feature_tuning;
 
         let handle = tokio::spawn(async move {

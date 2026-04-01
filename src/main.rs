@@ -29,6 +29,7 @@ async fn main() -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (feature_tx, _) = broadcast::channel(config.runtime.feature_broadcast_capacity);
+    let symbols = config.symbols();
     let (tui_book_tx, tui_book_rx) = if config.tui.enabled {
         let (tx, rx) = broadcast::channel(config.tui.broadcast_capacity);
         (Some(tx), Some(rx))
@@ -78,7 +79,7 @@ async fn main() -> Result<()> {
     let tui_handle = if config.tui.enabled {
         match tui_book_rx {
             Some(book_rx) => Some(tokio::spawn(tui::run_tui(
-                config.symbols().to_vec(),
+                symbols.clone(),
                 config.tui.depth_levels,
                 config.feature.publish_hz,
                 feature_tx.subscribe(),
@@ -97,7 +98,7 @@ async fn main() -> Result<()> {
 
     info!(
         exchange = %config.exchange(),
-        symbols = ?config.symbols(),
+        symbols = ?symbols,
         "exchange-feed started"
     );
 

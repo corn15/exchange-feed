@@ -684,7 +684,6 @@ mod tests {
                 streams: vec![PolymarketStreamConfig {
                     instrument: "poly_manual".to_string(),
                     mode: crate::config::PolymarketSelectorMode::StaticSlug,
-                    base: None,
                     timeframe: None,
                     slug_template: None,
                     slug: Some("bitboy-convicted".to_string()),

@@ -6,26 +6,25 @@ selector_poll_sec = 2
 bootstrap_via = "books"
 gamma_base_url = "https://gamma-api.polymarket.com"
 clob_base_url = "https://clob.polymarket.com"
-ws_url = "wss://clob.polymarket.com/ws/market"
+ws_url = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 
-[[source.polymarket.streams]]
-instrument = "poly_manual"
-mode = "static_slug"
-slug = "bitboy-convicted"
+# [[source.polymarket.streams]]
+# instrument = "poly_manual"
+# mode = "static_slug"
+# slug = "bitboy-convicted"
 
 [[source.polymarket.streams]]
 instrument = "poly_btc_15m"
 mode = "crypto_time_bucket"
-base = "BTC"
 timeframe = "15m"
-slug_template = "btc-updown-15m-{end_epoch}"
+slug_template = "btc-updown-15m-{start_epoch}"
 
 [feature]
 micro_vwap_levels = 10
 tick_trade_k = 500
 contract_entropy_depth = 200
 heavy_feature_hz = 10.0
-publish_hz = 10.0
+publish_hz = 100.0
 mid_buffer_len = 2048
 heavy_max_samples = 150
 
@@ -44,5 +43,5 @@ enabled = false
 depth_levels = 20
 broadcast_capacity = 2048
 
-[storage]
-path = "/tmp/exchange-feed-polymarket.jsonl"
+# [storage]
+# path = ""

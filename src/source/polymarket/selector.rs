@@ -32,8 +32,8 @@ pub fn next_rollover_at(
                 .timeframe
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("missing timeframe for {}", stream.instrument))?;
-            let bucket_end_epoch = next_bucket_end_epoch(timeframe, now)?;
-            let check_epoch = bucket_end_epoch
+            let rollover_epoch = current_bucket_end_epoch(timeframe, now)?;
+            let check_epoch = rollover_epoch
                 .checked_add(grace_sec)
                 .ok_or_else(|| anyhow::anyhow!("rollover deadline overflow"))?;
             let check_at = OffsetDateTime::from_unix_timestamp(check_epoch)
@@ -56,35 +56,46 @@ fn resolve_crypto_time_bucket_slug(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("missing slug_template for {}", stream.instrument))?;
 
-    let bucket_end_epoch = next_bucket_end_epoch(timeframe, now)?;
-    let bucket_end = chrono::Utc
-        .timestamp_opt(bucket_end_epoch, 0)
+    let active_bucket_start_epoch = current_bucket_start_epoch(timeframe, now)?;
+    let active_bucket_start = chrono::Utc
+        .timestamp_opt(active_bucket_start_epoch, 0)
         .single()
-        .ok_or_else(|| anyhow::anyhow!("invalid bucket end timestamp: {bucket_end_epoch}"))?;
-    let bucket_end_et = bucket_end.with_timezone(&New_York);
+        .ok_or_else(|| {
+            anyhow::anyhow!("invalid active bucket start timestamp: {active_bucket_start_epoch}")
+        })?;
+    let active_bucket_start_et = active_bucket_start.with_timezone(&New_York);
 
-    let hour_12 = match bucket_end_et.hour() % 12 {
+    let hour_12 = match active_bucket_start_et.hour() % 12 {
         0 => 12,
         value => value,
     };
     let replacements = [
-        ("{end_epoch}", bucket_end_epoch.to_string()),
-        ("{year}", bucket_end_et.year().to_string()),
+        ("{start_epoch}", active_bucket_start_epoch.to_string()),
+        ("{year}", active_bucket_start_et.year().to_string()),
         (
             "{month}",
-            bucket_end_et.format("%b").to_string().to_ascii_lowercase(),
+            active_bucket_start_et
+                .format("%b")
+                .to_string()
+                .to_ascii_lowercase(),
         ),
-        ("{day}", bucket_end_et.day().to_string()),
-        ("{day2}", format!("{:02}", bucket_end_et.day())),
+        ("{day}", active_bucket_start_et.day().to_string()),
+        ("{day2}", format!("{:02}", active_bucket_start_et.day())),
         ("{hour}", hour_12.to_string()),
         ("{hour2}", format!("{hour_12:02}")),
-        ("{hour24}", bucket_end_et.hour().to_string()),
-        ("{hour24_2}", format!("{:02}", bucket_end_et.hour())),
-        ("{minute}", bucket_end_et.minute().to_string()),
-        ("{minute2}", format!("{:02}", bucket_end_et.minute())),
+        ("{hour24}", active_bucket_start_et.hour().to_string()),
+        (
+            "{hour24_2}",
+            format!("{:02}", active_bucket_start_et.hour()),
+        ),
+        ("{minute}", active_bucket_start_et.minute().to_string()),
+        (
+            "{minute2}",
+            format!("{:02}", active_bucket_start_et.minute()),
+        ),
         (
             "{ampm}",
-            if bucket_end_et.hour() < 12 {
+            if active_bucket_start_et.hour() < 12 {
                 "am".to_string()
             } else {
                 "pm".to_string()
@@ -106,10 +117,20 @@ fn resolve_crypto_time_bucket_slug(
     Ok(slug)
 }
 
-fn next_bucket_end_epoch(timeframe: &str, now: OffsetDateTime) -> Result<i64> {
+fn current_bucket_start_epoch(timeframe: &str, now: OffsetDateTime) -> Result<i64> {
     let bucket_seconds = parse_timeframe_seconds(timeframe)?;
     let now_epoch = now.unix_timestamp();
-    Ok(((now_epoch / bucket_seconds) + 1) * bucket_seconds)
+    let bucket_index = now_epoch.div_euclid(bucket_seconds);
+    bucket_index
+        .checked_mul(bucket_seconds)
+        .ok_or_else(|| anyhow::anyhow!("active bucket timestamp overflow"))
+}
+
+fn current_bucket_end_epoch(timeframe: &str, now: OffsetDateTime) -> Result<i64> {
+    let bucket_seconds = parse_timeframe_seconds(timeframe)?;
+    current_bucket_start_epoch(timeframe, now)?
+        .checked_add(bucket_seconds)
+        .ok_or_else(|| anyhow::anyhow!("active bucket end timestamp overflow"))
 }
 
 fn parse_timeframe_seconds(raw: &str) -> Result<i64> {
@@ -143,7 +164,6 @@ mod tests {
         let stream = PolymarketStreamConfig {
             instrument: "poly_manual".to_string(),
             mode: PolymarketSelectorMode::StaticSlug,
-            base: None,
             timeframe: None,
             slug_template: None,
             slug: Some("bitboy-convicted".to_string()),
@@ -161,7 +181,6 @@ mod tests {
         let stream = PolymarketStreamConfig {
             instrument: "poly_manual".to_string(),
             mode: PolymarketSelectorMode::StaticSlug,
-            base: None,
             timeframe: None,
             slug_template: None,
             slug: Some("bitboy-convicted".to_string()),
@@ -172,18 +191,35 @@ mod tests {
     }
 
     #[test]
-    fn crypto_time_bucket_supports_end_epoch_template() {
+    fn crypto_time_bucket_supports_start_epoch_template_for_active_bucket() {
         let stream = PolymarketStreamConfig {
             instrument: "poly_btc_15m".to_string(),
             mode: PolymarketSelectorMode::CryptoTimeBucket,
-            base: Some("BTC".to_string()),
+            timeframe: Some("15m".to_string()),
+            slug_template: Some("btc-updown-15m-{start_epoch}".to_string()),
+            slug: None,
+        };
+        let now = OffsetDateTime::from_unix_timestamp(1_743_500_111).expect("time");
+        let slug = resolve_slug(&stream, now).expect("resolve crypto bucket slug");
+        assert_eq!(slug, "btc-updown-15m-1743499800");
+    }
+
+    #[test]
+    fn crypto_time_bucket_rejects_end_epoch_placeholder() {
+        let stream = PolymarketStreamConfig {
+            instrument: "poly_btc_15m".to_string(),
+            mode: PolymarketSelectorMode::CryptoTimeBucket,
             timeframe: Some("15m".to_string()),
             slug_template: Some("btc-updown-15m-{end_epoch}".to_string()),
             slug: None,
         };
         let now = OffsetDateTime::from_unix_timestamp(1_743_500_111).expect("time");
-        let slug = resolve_slug(&stream, now).expect("resolve crypto bucket slug");
-        assert_eq!(slug, "btc-updown-15m-1743500700");
+        let error = resolve_slug(&stream, now).expect_err("end_epoch placeholder should fail");
+        let details = format!("{error:#}");
+        assert!(
+            details.contains("unsupported placeholder"),
+            "unexpected error details: {details}"
+        );
     }
 
     #[test]
@@ -191,14 +227,13 @@ mod tests {
         let stream = PolymarketStreamConfig {
             instrument: "poly_eth_1h".to_string(),
             mode: PolymarketSelectorMode::CryptoTimeBucket,
-            base: Some("ETH".to_string()),
             timeframe: Some("1h".to_string()),
             slug_template: Some("ethereum-up-or-down-{month}-{day}-{hour}{ampm}-et".to_string()),
             slug: None,
         };
         let now = OffsetDateTime::from_unix_timestamp(1_743_500_111).expect("time");
         let slug = resolve_slug(&stream, now).expect("resolve crypto bucket slug");
-        assert_eq!(slug, "ethereum-up-or-down-apr-1-6am-et");
+        assert_eq!(slug, "ethereum-up-or-down-apr-1-5am-et");
     }
 
     #[test]
@@ -206,9 +241,8 @@ mod tests {
         let stream = PolymarketStreamConfig {
             instrument: "poly_btc_15m".to_string(),
             mode: PolymarketSelectorMode::CryptoTimeBucket,
-            base: Some("BTC".to_string()),
             timeframe: Some("15m".to_string()),
-            slug_template: Some("btc-updown-15m-{end_epoch}".to_string()),
+            slug_template: Some("btc-updown-15m-{start_epoch}".to_string()),
             slug: None,
         };
         let now = OffsetDateTime::from_unix_timestamp(1_743_500_111).expect("time");

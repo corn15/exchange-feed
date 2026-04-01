@@ -50,7 +50,6 @@ pub fn build_source(config: &RuntimeConfig) -> Result<Box<dyn MarketDataSource>>
         )),
         ActiveSourceConfig::Polymarket {
             config: poly_config,
-            ..
         } => Box::new(polymarket::PolymarketSource::new(
             config.exchange().to_string(),
             poly_config.clone(),
