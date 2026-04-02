@@ -116,6 +116,7 @@ impl SourceEvent {
 pub struct FeatureSnapshot {
     pub exchange: String,
     pub instrument: String,
+    pub metadata_version: u64,
     pub seq: u64,
     pub ts_recv_ms: i64,
     pub ts_exch_ms: Option<i64>,

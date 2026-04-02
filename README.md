@@ -9,7 +9,7 @@ L2 order book + feature engine (multi-symbol) with:
 - Local TUI visualization (top-N book + features)
 - Append-only JSONL storage for deterministic replay/rebuild (MarketEvent-driven)
 
-Project status: Phase 4 Polymarket source support is in place; replay CLI and remote metadata are still pending.
+Project status: Phase 5 remote metadata support is in place; replay CLI is still pending.
 
 ## Quickstart
 
@@ -110,6 +110,7 @@ For Polymarket rollover and runtime market rebinding, a new `metadata_upsert` im
 
 `FeatureSnapshot` is the strategy-facing payload:
 
+- `metadata_version`
 - `mid_price`
 - `micro_price`
 - `tick_intensity` (from trades)
@@ -147,14 +148,18 @@ Enable server:
 
 Proto:
 
-- `proto/feature.proto` (`exchangefeed.v1.FeatureStreamService/SubscribeFeatures`)
+- `proto/feature.proto`
+- `exchangefeed.v1.FeedService/SubscribeFeatures`
+- `exchangefeed.v1.FeedService/SubscribeMetadata`
 
 Semantics:
 
-- The stream is **lossy/latest-only** for slow clients.
+- Feature stream is **lossy/latest-only** for slow clients.
   - Intermediate updates may be dropped when the receiver lags.
   - No per-client queue buildup (server won't accumulate latency/memory).
   - Server logs warnings when a subscriber lags (dropped count grows).
+- Metadata stream replays the current metadata snapshot on subscribe, then pushes live upserts.
+- `FeatureUpdate.metadata_version` lets downstream consumers correlate feature updates with the latest metadata binding.
 
 ## Storage (JSONL)
 
@@ -198,5 +203,4 @@ Configuration examples:
 ## Roadmap
 
 - Replay command (read JSONL, rebuild book, recompute features)
-- Remote metadata stream for downstream consumers
 - Optional NATS publisher (keeping core engine unchanged)

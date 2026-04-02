@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -13,6 +14,7 @@ use crate::model::{
     SourceEvent, TuiBookSnapshot,
 };
 use crate::order_book::L2OrderBook;
+use crate::publish::MetadataHub;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum SymbolLifecycle {
@@ -94,7 +96,8 @@ pub fn spawn_symbol_engines(
                         let Some(features) = &features else {
                             continue;
                         };
-                        let feature_snapshot = features.snapshot(seq);
+                        let metadata_version = metadata.as_ref().map_or(0, |value| value.version);
+                        let feature_snapshot = features.snapshot(seq, metadata_version);
                         let ts_recv_ms = feature_snapshot.ts_recv_ms;
                         let _ = feature_tx.send(feature_snapshot);
                         if let Some(tui_tx) = &tui_tx {
@@ -206,6 +209,7 @@ pub fn spawn_router(
     mut input_rx: mpsc::Receiver<SourceEvent>,
     symbol_txs: HashMap<String, mpsc::Sender<SourceEvent>>,
     storage_tx: Option<mpsc::Sender<PersistedRecord>>,
+    metadata_hub: Option<Arc<MetadataHub>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -225,6 +229,11 @@ pub fn spawn_router(
                         if storage.send(record).await.is_err() {
                             warn!("storage channel closed");
                         }
+                    }
+                    if let (Some(metadata_hub), SourceEvent::MetadataUpsert(value)) =
+                        (&metadata_hub, &event)
+                    {
+                        metadata_hub.publish(value.clone());
                     }
                     let instrument = event.instrument().to_string();
                     if let Some(tx) = symbol_txs.get(&instrument) {
@@ -359,6 +368,7 @@ mod tests {
 
         let first = wait_for_feature_seq(&mut feature_rx, 1).await;
         assert_eq!(first.seq, 1);
+        assert_eq!(first.metadata_version, 1);
         drain_feature_rx(&mut feature_rx);
         drain_tui_rx(&mut tui_rx);
 
@@ -393,6 +403,7 @@ mod tests {
 
         let second = wait_for_feature_seq(&mut feature_rx, 2).await;
         assert_eq!(second.seq, 2);
+        assert_eq!(second.metadata_version, 2);
         let second_tui = wait_for_tui_tick_size(&mut tui_rx, 0.1).await;
         assert!((second_tui.tick_size - 0.1).abs() < 1e-12);
 

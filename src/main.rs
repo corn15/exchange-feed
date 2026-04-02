@@ -16,8 +16,8 @@ use clap::Parser;
 use cli::Cli;
 use config::RuntimeConfig;
 use engine::{spawn_router, spawn_symbol_engines};
-use publish::RemoteFeaturePublisher;
-use publish::grpc::GrpcFeaturePublisher;
+use publish::grpc::GrpcRemotePublisher;
+use publish::{MetadataHub, RemotePublisher};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
 
@@ -47,6 +47,10 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    let metadata_hub = config
+        .remote
+        .enabled
+        .then(|| Arc::new(MetadataHub::new(config.runtime.feature_broadcast_capacity)));
 
     let mut source = source::build_source(&config)?;
     source.init().await.context("source init failed")?;
@@ -61,15 +65,22 @@ async fn main() -> Result<()> {
         event_rx,
         symbol_txs,
         storage_tx.clone(),
+        metadata_hub.clone(),
         shutdown_rx.clone(),
     );
 
     let source_handle = tokio::spawn(source.run(event_tx, shutdown_rx.clone()));
 
     let remote_handle = if config.remote.enabled {
-        let publisher: Arc<dyn RemoteFeaturePublisher> = Arc::new(
-            GrpcFeaturePublisher::new(config.remote.grpc_bind, feature_tx.clone())
-                .context("invalid --grpc-bind address")?,
+        let publisher: Arc<dyn RemotePublisher> = Arc::new(
+            GrpcRemotePublisher::new(
+                config.remote.grpc_bind,
+                feature_tx.clone(),
+                metadata_hub
+                    .clone()
+                    .expect("metadata hub should exist when remote is enabled"),
+            )
+            .context("invalid --grpc-bind address")?,
         );
         Some(tokio::spawn(publisher.run(shutdown_rx.clone())))
     } else {

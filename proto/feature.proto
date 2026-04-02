@@ -6,6 +6,10 @@ message SubscribeFeaturesRequest {
   repeated string instruments = 1;
 }
 
+message SubscribeMetadataRequest {
+  repeated string instruments = 1;
+}
+
 message FeatureUpdate {
   string exchange = 1;
   string instrument = 2;
@@ -37,8 +41,46 @@ message FeatureUpdate {
   bool has_bid_vwap_price = 28;
   double ask_vwap_price = 29;
   bool has_ask_vwap_price = 30;
+  uint64 metadata_version = 31;
 }
 
-service FeatureStreamService {
+message SpotMetadata {
+  string venue_symbol = 1;
+  string base_asset = 2;
+  string quote_asset = 3;
+  double tick_size = 4;
+  double size_step = 5;
+  bool has_size_step = 6;
+  double min_size = 7;
+  bool has_min_size = 8;
+  double min_notional = 9;
+  bool has_min_notional = 10;
+}
+
+message BinaryComplementaryMetadata {
+  string slug = 1;
+  string condition_id = 2;
+  string canonical_outcome = 3;
+  string canonical_token_id = 4;
+  string complement_token_id = 5;
+  double tick_size = 6;
+  double min_order_size = 7;
+  int64 end_ts_ms = 8;
+}
+
+message MetadataUpdate {
+  string source = 1;
+  string instrument = 2;
+  uint64 version = 3;
+  int64 ts_recv_ms = 4;
+
+  oneof metadata_kind {
+    SpotMetadata spot = 10;
+    BinaryComplementaryMetadata binary_complementary = 11;
+  }
+}
+
+service FeedService {
   rpc SubscribeFeatures(SubscribeFeaturesRequest) returns (stream FeatureUpdate);
+  rpc SubscribeMetadata(SubscribeMetadataRequest) returns (stream MetadataUpdate);
 }

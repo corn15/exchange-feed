@@ -121,10 +121,11 @@ impl FeatureComputer {
             contract_price_entropy(book, self.cfg.contract_entropy_depth);
     }
 
-    pub fn snapshot(&self, seq: u64) -> FeatureSnapshot {
+    pub fn snapshot(&self, seq: u64, metadata_version: u64) -> FeatureSnapshot {
         FeatureSnapshot {
             exchange: self.exchange.clone(),
             instrument: self.instrument.clone(),
+            metadata_version,
             seq,
             ts_recv_ms: self.latest_ts_recv_ms,
             ts_exch_ms: self.latest_ts_exch_ms,
