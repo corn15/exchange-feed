@@ -148,7 +148,7 @@ Enable server:
 
 Proto:
 
-- `proto/feature.proto`
+- `proto/feed.proto`
 - `exchangefeed.v1.FeedService/SubscribeFeatures`
 - `exchangefeed.v1.FeedService/SubscribeMetadata`
 

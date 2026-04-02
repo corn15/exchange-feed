@@ -379,35 +379,6 @@ fn draw_ui(
     } else {
         feature_lines.push(Line::from("waiting for feature stream..."));
     }
-    if let Some(book_snapshot) = book {
-        let book_best_bid = book_snapshot
-            .bids
-            .first()
-            .map(|level| (level.price_ticks as f64) * book_snapshot.tick_size);
-        let book_best_ask = book_snapshot
-            .asks
-            .first()
-            .map(|level| (level.price_ticks as f64) * book_snapshot.tick_size);
-        let book_mid = match (book_best_bid, book_best_ask) {
-            (Some(bid), Some(ask)) => Some((bid + ask) / 2.0),
-            _ => None,
-        };
-        feature_lines.push(Line::from(format!("book_seq: {}", book_snapshot.seq)));
-        feature_lines.push(Line::from(format!(
-            "book_ts_recv_ms: {}",
-            book_snapshot.ts_recv_ms
-        )));
-        feature_lines.push(Line::from(format!(
-            "book_best_bid: {}",
-            fmt_opt_f64(book_best_bid)
-        )));
-        feature_lines.push(Line::from(format!(
-            "book_best_ask: {}",
-            fmt_opt_f64(book_best_ask)
-        )));
-        feature_lines.push(Line::from(format!("book_mid: {}", fmt_opt_f64(book_mid))));
-    }
-
     let feature_panel = Paragraph::new(feature_lines)
         .wrap(Wrap { trim: true })
         .block(Block::default().title("Features").borders(Borders::ALL));
