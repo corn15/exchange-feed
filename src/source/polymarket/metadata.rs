@@ -126,10 +126,9 @@ fn same_binding(current: &BinaryComplementaryMetadata, next: &BinaryComplementar
 
 fn parse_market_end_ts_ms(market: &GammaMarketResponse) -> Result<i64> {
     let raw = market
-        .end_date_iso
+        .end_date
         .as_deref()
-        .or(market.end_date.as_deref())
-        .ok_or_else(|| anyhow::anyhow!("missing market end date for slug={}", market.slug))?;
+        .ok_or_else(|| anyhow::anyhow!("missing market end_date for slug={}", market.slug))?;
 
     const RFC3339_WITHOUT_OFFSET: &[time::format_description::FormatItem<'static>] =
         time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]");
@@ -166,7 +165,7 @@ mod tests {
                 "outcomes": "[\"Yes\", \"No\"]",
                 "clobTokenIds": "[\"1\", \"2\"]",
                 "orderMinSize": 5,
-                "endDateIso": "2026-03-31"
+                "endDate": "2026-03-31"
             }"#,
         )
         .expect("decode sample market")
@@ -201,5 +200,34 @@ mod tests {
             MetadataTransition::Unchanged => {}
             other => panic!("unexpected transition: {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolve_market_uses_end_date_timestamp_from_gamma_payload() {
+        let market: GammaMarketResponse = serde_json::from_str(
+            r#"{
+                "slug": "btc-updown-15m-1775280600",
+                "conditionId": "0x729a73290d9fe7d25c6da56ce57bfa5a6c45ff7e25180f09b2684a3fe1806569",
+                "outcomes": "[\"Up\", \"Down\"]",
+                "clobTokenIds": "[\"18913089728268256068549056974152626529998722882564654696421733006094806508499\", \"7060246953586071408184468376626324120692078287457585351717175476947563268971\"]",
+                "orderMinSize": 5,
+                "endDate": "2026-04-04T05:45:00Z",
+                "endDateIso": "2026-04-04"
+            }"#,
+        )
+        .expect("decode gamma market response");
+
+        let resolved = resolve_market(market).expect("resolve market");
+        assert_eq!(resolved.canonical_outcome, "up");
+        assert_eq!(
+            resolved.canonical_token_id,
+            "18913089728268256068549056974152626529998722882564654696421733006094806508499"
+        );
+        assert_eq!(
+            resolved.complement_token_id,
+            "7060246953586071408184468376626324120692078287457585351717175476947563268971"
+        );
+        assert_eq!(resolved.min_order_size, 5.0);
+        assert_eq!(resolved.end_ts_ms, 1_775_281_500_000);
     }
 }

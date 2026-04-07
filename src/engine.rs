@@ -73,6 +73,7 @@ pub fn spawn_symbol_engines(
             let mut metadata: Option<InstrumentMetadata> = None;
             let mut features: Option<FeatureComputer> = None;
             let mut seq: u64 = 0;
+            let mut last_published_seq: Option<u64> = None;
             let mut lifecycle = SymbolLifecycle::AwaitingMetadata;
 
             loop {
@@ -93,6 +94,9 @@ pub fn spawn_symbol_engines(
                         if lifecycle != SymbolLifecycle::Live {
                             continue;
                         }
+                        if last_published_seq == Some(seq) {
+                            continue;
+                        }
                         let Some(features) = &features else {
                             continue;
                         };
@@ -100,6 +104,7 @@ pub fn spawn_symbol_engines(
                         let feature_snapshot = features.snapshot(seq, metadata_version);
                         let ts_recv_ms = feature_snapshot.ts_recv_ms;
                         let _ = feature_tx.send(feature_snapshot);
+                        last_published_seq = Some(seq);
                         if let Some(tui_tx) = &tui_tx {
                             let (bids, asks) = book.top_levels(tui_depth_levels);
                             let tick_size = metadata.as_ref().map_or(1.0, |value| value.kind.tick_size());
@@ -406,6 +411,41 @@ mod tests {
         assert_eq!(second.metadata_version, 2);
         let second_tui = wait_for_tui_tick_size(&mut tui_rx, 0.1).await;
         assert!((second_tui.tick_size - 0.1).abs() < 1e-12);
+
+        shutdown_engine(shutdown_tx, handles).await;
+    }
+
+    #[tokio::test]
+    async fn does_not_republish_same_feature_seq_without_new_market_event() {
+        let (tx, mut feature_rx, _tui_rx, shutdown_tx, handles) =
+            setup_single_symbol_engine("BTCUSDT").await;
+
+        tx.send(SourceEvent::MetadataUpsert(spot_metadata(
+            "BTCUSDT", 1, 0.01, 3_000,
+        )))
+        .await
+        .expect("send metadata");
+        tx.send(snapshot_event("BTCUSDT", 3_010, 100, 101))
+            .await
+            .expect("send bootstrap snapshot");
+
+        let first = wait_for_feature_seq(&mut feature_rx, 1).await;
+        assert_eq!(first.seq, 1);
+        drain_feature_rx(&mut feature_rx);
+
+        assert!(
+            timeout(Duration::from_millis(125), feature_rx.recv())
+                .await
+                .is_err(),
+            "feature stream should stay idle without a new market event"
+        );
+
+        tx.send(delta_event("BTCUSDT", 3_020))
+            .await
+            .expect("send delta");
+
+        let second = wait_for_feature_seq(&mut feature_rx, 2).await;
+        assert_eq!(second.seq, 2);
 
         shutdown_engine(shutdown_tx, handles).await;
     }

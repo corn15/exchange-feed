@@ -32,8 +32,6 @@ pub struct GammaMarketResponse {
     #[serde(deserialize_with = "deserialize_f64_from_any")]
     pub order_min_size: f64,
     #[serde(default)]
-    pub end_date_iso: Option<String>,
-    #[serde(default)]
     pub end_date: Option<String>,
 }
 
@@ -346,12 +344,13 @@ mod tests {
             "outcomes": "[\"Yes\", \"No\"]",
             "clobTokenIds": "[\"1\", \"2\"]",
             "orderMinSize": 5,
-            "endDateIso": "2026-03-31"
+            "endDate": "2026-03-31"
         }"#;
         let market: GammaMarketResponse =
             serde_json::from_str(raw).expect("decode gamma market response");
         assert_eq!(market.outcomes, ["Yes", "No"]);
         assert_eq!(market.clob_token_ids, ["1", "2"]);
         assert_eq!(market.order_min_size, 5.0);
+        assert_eq!(market.end_date.as_deref(), Some("2026-03-31"));
     }
 }

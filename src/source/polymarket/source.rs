@@ -781,7 +781,7 @@ mod tests {
                             "outcomes": "[\"Yes\", \"No\"]",
                             "clobTokenIds": "[\"1\", \"2\"]",
                             "orderMinSize": 5,
-                            "endDateIso": "2026-03-31"
+                            "endDate": "2026-03-31"
                         }"#
                     } else if first_line.starts_with("POST /books ") {
                         r#"[
