@@ -51,12 +51,17 @@ async fn main() -> Result<()> {
         .remote
         .enabled
         .then(|| Arc::new(MetadataHub::new(config.runtime.feature_broadcast_capacity)));
+    let remote_feature_tx = config.remote.enabled.then(|| {
+        let (tx, _) = broadcast::channel(config.runtime.feature_broadcast_capacity);
+        tx
+    });
 
     let mut source = source::build_source(&config)?;
     source.init().await.context("source init failed")?;
     let (symbol_txs, mut symbol_handles) = spawn_symbol_engines(
         &config,
         feature_tx.clone(),
+        remote_feature_tx.clone(),
         tui_book_tx.clone(),
         config.tui.depth_levels,
         shutdown_rx.clone(),
@@ -75,7 +80,9 @@ async fn main() -> Result<()> {
         let publisher: Arc<dyn RemotePublisher> = Arc::new(
             GrpcRemotePublisher::new(
                 config.remote.grpc_bind,
-                feature_tx.clone(),
+                remote_feature_tx
+                    .clone()
+                    .expect("remote feature tx should exist when remote is enabled"),
                 metadata_hub
                     .clone()
                     .expect("metadata hub should exist when remote is enabled"),

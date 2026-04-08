@@ -35,6 +35,7 @@ struct FeatureRuntimeTuning {
 pub fn spawn_symbol_engines(
     config: &RuntimeConfig,
     feature_tx: broadcast::Sender<FeatureSnapshot>,
+    remote_feature_tx: Option<broadcast::Sender<FeatureSnapshot>>,
     tui_tx: Option<broadcast::Sender<TuiBookSnapshot>>,
     tui_depth_levels: usize,
     shutdown_rx: watch::Receiver<bool>,
@@ -64,6 +65,7 @@ pub fn spawn_symbol_engines(
             1.0 / config.feature.publish_hz.max(0.1),
         ));
         let feature_tx = feature_tx.clone();
+        let remote_feature_tx = remote_feature_tx.clone();
         let tui_tx = tui_tx.clone();
         let exchange = config.exchange().to_string();
         let feature_tuning = feature_tuning;
@@ -196,6 +198,16 @@ pub fn spawn_symbol_engines(
                                 }
                                 if lifecycle == SymbolLifecycle::AwaitingSnapshot && is_snapshot {
                                     lifecycle = SymbolLifecycle::Live;
+                                }
+                                if lifecycle == SymbolLifecycle::Live {
+                                    if let (Some(remote_feature_tx), Some(features)) =
+                                        (&remote_feature_tx, &features)
+                                    {
+                                        let metadata_version =
+                                            metadata.as_ref().map_or(0, |value| value.version);
+                                        let _ = remote_feature_tx
+                                            .send(features.snapshot(seq, metadata_version));
+                                    }
                                 }
                             }
                         }
@@ -466,6 +478,7 @@ mod tests {
         let (symbol_txs, handles) = spawn_symbol_engines(
             &config,
             feature_tx,
+            None,
             Some(tui_tx),
             config.tui.depth_levels,
             shutdown_rx,

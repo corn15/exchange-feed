@@ -11,7 +11,7 @@ micro_vwap_levels = 10
 tick_trade_k = 500
 contract_entropy_depth = 200
 heavy_feature_hz = 10.0
-publish_hz = 10.0
+publish_hz = 250.0
 mid_buffer_len = 2048
 heavy_max_samples = 150
 
@@ -23,7 +23,7 @@ storage_channel_capacity = 32768
 
 [remote]
 enabled = true
-grpc_bind = "0.0.0.0:50051"
+grpc_bind = "0.0.0.0:50053"
 
 [tui]
 enabled = false

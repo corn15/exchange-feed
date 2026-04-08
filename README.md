@@ -154,10 +154,12 @@ Proto:
 
 Semantics:
 
+- Feature stream is hot (`on_update`) only.
+  - Subscription does not replay current feature snapshot.
+  - Subscriber receives future live market-driven feature updates only.
 - Feature stream is **lossy/latest-only** for slow clients.
   - Intermediate updates may be dropped when the receiver lags.
   - No per-client queue buildup (server won't accumulate latency/memory).
-  - Server logs warnings when a subscriber lags (dropped count grows).
 - Metadata stream replays the current metadata snapshot on subscribe, then pushes live upserts.
 - `FeatureUpdate.metadata_version` lets downstream consumers correlate feature updates with the latest metadata binding.
 

@@ -342,15 +342,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn feature_subscription_is_hot_stream_without_initial_replay() {
+        let metadata_hub = Arc::new(MetadataHub::new(16));
+        let (service, _feature_tx) = test_service(metadata_hub);
+
+        let response = pb::feed_service_server::FeedService::subscribe_features(
+            &service,
+            Request::new(pb::SubscribeFeaturesRequest {
+                instruments: vec!["BTCUSDT".to_string()],
+            }),
+        )
+        .await
+        .expect("subscribe features");
+        let mut stream = response.into_inner();
+
+        assert!(
+            timeout(Duration::from_millis(150), stream.next())
+                .await
+                .is_err(),
+            "hot feature stream should not replay initial snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn feature_subscription_pushes_live_updates_and_filters_instruments() {
+        let metadata_hub = Arc::new(MetadataHub::new(16));
+        let (service, feature_tx) = test_service(metadata_hub);
+
+        let response = pb::feed_service_server::FeedService::subscribe_features(
+            &service,
+            Request::new(pb::SubscribeFeaturesRequest {
+                instruments: vec!["btcusdt".to_string()],
+            }),
+        )
+        .await
+        .expect("subscribe features");
+        let mut stream = response.into_inner();
+
+        let _ = feature_tx.send(feature_snapshot("ETHUSDT", 1, 1_700_000_000_000));
+        let _ = feature_tx.send(feature_snapshot("BTCUSDT", 2, 1_700_000_000_100));
+
+        let only = timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("feature timeout")
+            .expect("feature event")
+            .expect("feature result");
+        assert_eq!(only.instrument, "BTCUSDT");
+        assert_eq!(only.seq, 2);
+
+        assert!(
+            timeout(Duration::from_millis(150), stream.next())
+                .await
+                .is_err(),
+            "filtered feature subscriber should not receive unrelated feature"
+        );
+    }
+
+    #[tokio::test]
     async fn metadata_subscription_replays_current_snapshot_and_live_updates() {
-        let (feature_tx, _) = broadcast::channel(16);
         let metadata_hub = Arc::new(MetadataHub::new(16));
         metadata_hub.publish(polymarket_metadata("poly_btc_15m", 1, "btc-updown-1"));
-
-        let service = GrpcStreamServiceImpl {
-            feature_tx,
-            metadata_hub: metadata_hub.clone(),
-        };
+        let (service, _feature_tx) = test_service(metadata_hub.clone());
 
         let response = pb::feed_service_server::FeedService::subscribe_metadata(
             &service,
@@ -394,15 +446,10 @@ mod tests {
 
     #[tokio::test]
     async fn metadata_subscription_filters_to_requested_instruments() {
-        let (feature_tx, _) = broadcast::channel(16);
         let metadata_hub = Arc::new(MetadataHub::new(16));
         metadata_hub.publish(spot_metadata("BTCUSDT", 1));
         metadata_hub.publish(spot_metadata("ETHUSDT", 1));
-
-        let service = GrpcStreamServiceImpl {
-            feature_tx,
-            metadata_hub,
-        };
+        let (service, _feature_tx) = test_service(metadata_hub);
 
         let response = pb::feed_service_server::FeedService::subscribe_metadata(
             &service,
@@ -431,14 +478,9 @@ mod tests {
 
     #[tokio::test]
     async fn metadata_subscription_allows_initial_version_zero() {
-        let (feature_tx, _) = broadcast::channel(16);
         let metadata_hub = Arc::new(MetadataHub::new(16));
         metadata_hub.publish(spot_metadata("BTCUSDT", 0));
-
-        let service = GrpcStreamServiceImpl {
-            feature_tx,
-            metadata_hub,
-        };
+        let (service, _feature_tx) = test_service(metadata_hub);
 
         let response = pb::feed_service_server::FeedService::subscribe_metadata(
             &service,
@@ -457,6 +499,42 @@ mod tests {
             .expect("metadata result");
         assert_eq!(first.instrument, "BTCUSDT");
         assert_eq!(first.version, 0);
+    }
+
+    fn test_service(
+        metadata_hub: Arc<MetadataHub>,
+    ) -> (GrpcStreamServiceImpl, broadcast::Sender<FeatureSnapshot>) {
+        let (feature_tx, _) = broadcast::channel(16);
+        (
+            GrpcStreamServiceImpl {
+                feature_tx: feature_tx.clone(),
+                metadata_hub,
+            },
+            feature_tx,
+        )
+    }
+
+    fn feature_snapshot(instrument: &str, seq: u64, ts_recv_ms: i64) -> FeatureSnapshot {
+        FeatureSnapshot {
+            exchange: "mock".to_string(),
+            instrument: instrument.to_string(),
+            metadata_version: 1,
+            seq,
+            ts_recv_ms,
+            ts_exch_ms: None,
+            mid_price: Some(100.0),
+            micro_price: Some(100.1),
+            best_bid_price: Some(99.9),
+            best_ask_price: Some(100.2),
+            bid_vwap_price: Some(99.8),
+            ask_vwap_price: Some(100.3),
+            tick_intensity: Some(3.0),
+            sample_entropy: Some(0.1),
+            permutation_entropy: Some(0.2),
+            contract_price_entropy: Some(0.3),
+            hurst_exponent: Some(0.4),
+            microprice_divergence: Some(0.1),
+        }
     }
 
     fn spot_metadata(instrument: &str, version: u64) -> InstrumentMetadata {
